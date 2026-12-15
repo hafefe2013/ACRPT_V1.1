@@ -135,8 +135,8 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
       setError('กรุณากรอกชื่อและนามสกุลให้ครบถ้วน');
       return;
     }
-    if (age < 17 || age > 65) {
-      setError('กรุณาระบุอายุระหว่าง 17–65 ปี');
+    if (age < 14 || age > 65) {
+      setError('กรุณาระบุอายุระหว่าง 14–65 ปี');
       return;
     }
     if (queueNo < 1) {
@@ -428,7 +428,7 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
               </label>
               <input
                 type="number"
-                min={17}
+                min={14}
                 max={65}
                 value={age}
                 onChange={(e) => setAge(Number(e.target.value))}

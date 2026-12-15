@@ -45,16 +45,50 @@ function loadStateFromStorage(): AcrptAppState {
         },
       },
     };
+    const tableJan67FlagKey = 'rta_acrpt_table_jan67_migrated';
+    const hasMigratedJan67 = localStorage.getItem(tableJan67FlagKey) === '1';
+
+    const finalExaminees = !hasMigratedJan67
+      ? parsed.examinees.map((ex) => {
+          const updatedScores = { ...ex.scores };
+          ([1, 2, 3, 4, 5, 6] as StationId[]).forEach((sid) => {
+            const rec = updatedScores[sid];
+            if (rec) {
+              updatedScores[sid] = {
+                ...rec,
+                points: calculateStationPoints(
+                  sid,
+                  rec.rawValue,
+                  ex.gender,
+                  ex.age,
+                  normalizedState.settings.station5Mode
+                ),
+              };
+            }
+          });
+          return { ...ex, scores: updatedScores };
+        })
+      : normalizedState.examinees;
+
+    const finalState: AcrptAppState = {
+      ...normalizedState,
+      examinees: finalExaminees,
+    };
+
     if (
       migratedUnitName !== parsed.settings.unitName ||
-      migratedMinStationScore !== parsed.settings.minStationScore
+      migratedMinStationScore !== parsed.settings.minStationScore ||
+      !hasMigratedJan67
     ) {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(normalizedState));
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(finalState));
     }
     if (!hasMigratedMin70) {
       localStorage.setItem(min70FlagKey, '1');
     }
-    return normalizedState;
+    if (!hasMigratedJan67) {
+      localStorage.setItem(tableJan67FlagKey, '1');
+    }
+    return finalState;
   } catch {
     return createInitialSeedState();
   }
@@ -404,15 +438,15 @@ export function useAcrptStore() {
     const sorted = [...state.examinees].sort((a, b) => a.queueNo - b.queueNo);
 
     const stationGroupLabels: Record<StationId, string> = {
-      1: 'สถานี 1: ท่ายกน้ำหนัก 3 ครั้ง (MDL)',
-      2: 'สถานี 2: ท่าโยนลูกบอลน้ำหนัก (SPT)',
-      3: 'สถานี 3: ท่าดันพื้นละมือ 2 นาที (HRP)',
-      4: 'สถานี 4: ท่าวิ่ง-ลาก-ยก (SDC)',
+      1: 'สถานี 1: งอเข่าครึ่งนั่งยกบาร์น้ำหนัก (MDL)',
+      2: 'สถานี 2: ย่อตัวทุ่มน้ำหนักไปด้านหลัง (SPT)',
+      3: 'สถานี 3: ดันพื้นละมือกางแขน 2 นาที (HRP)',
+      4: 'สถานี 4: วิ่งพร้อมลากและยกสิ่งของ (SDC)',
       5:
         state.settings.station5Mode === 'plank'
           ? 'สถานี 5: ท่ากระดานคว่ำ (PLK)'
           : 'สถานี 5: ท่าโหนยกเข่าแตะศอก (LTK)',
-      6: 'สถานี 6: วิ่ง 2 กิโลเมตร (2KR)',
+      6: 'สถานี 6: วิ่ง 2 กม. (2KR)',
     };
 
     // Sheet 1: Individual Results
