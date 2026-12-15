@@ -1,3 +1,4 @@
+import { supabase } from './supabase'
 import React, { useState } from 'react';
 import {
   ShieldCheck,
@@ -45,7 +46,32 @@ export default function App() {
   const [stationTab, setStationTab] = useState<StationTab>('terminal');
   const [adminPreviewStation, setAdminPreviewStation] = useState<StationId>(1);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+const testSupabase = async () => {
 
+  const { data, error } =
+    await supabase
+      .from('physical_exam')
+      .insert([
+        {
+          rank: 'ทดสอบ',
+          fullname: 'เชื่อมต่อสำเร็จ',
+          weight: 70,
+          height: 170,
+          waist: 32,
+          bmi: 24,
+          result: 'ผ่าน'
+        }
+      ])
+
+  console.log(data)
+  console.log(error)
+
+  if (error) {
+    alert('เชื่อมต่อไม่สำเร็จ')
+  } else {
+    alert('เชื่อมต่อสำเร็จ')
+  }
+}
   if (!currentUser) {
     return (
       <LoginScreen
@@ -194,6 +220,12 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-3 shrink-0">
+            <button
+  onClick={testSupabase}
+  className="px-3 py-2 bg-green-600 text-white rounded"
+>
+  ทดสอบ Supabase
+</button>
             <button
               type="button"
               onClick={() => setCurrentUser(null)}
