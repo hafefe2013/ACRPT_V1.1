@@ -41,22 +41,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ settings, onLogin }) =
     }
   };
 
-  const handleQuickDemoFill = () => {
-    setError(null);
-    if (selectedMode === 'admin') {
-      setPin(settings.adminPin);
-      onLogin({ type: 'admin', label: 'ผู้ดูแลระบบ (Admin)' });
-    } else {
-      const st = stations.find((s) => s.id === selectedStation)!;
-      setPin(settings.stationPins[selectedStation]);
-      onLogin({
-        type: 'station',
-        stationId: selectedStation,
-        label: `กรรมการสถานีที่ ${selectedStation} (${st.code})`,
-      });
-    }
-  };
-
   return (
     <div className="min-h-screen bg-slate-50 flex flex-col justify-center py-10 px-4 sm:px-6 lg:px-8">
       <div className="max-w-4xl w-full mx-auto grid grid-cols-1 lg:grid-cols-12 bg-white border border-slate-200 rounded-xl overflow-hidden">
@@ -98,13 +82,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ settings, onLogin }) =
                 </span>
               </div>
             </div>
-          </div>
-
-          <div className="mt-8 pt-5 border-t border-slate-800 text-xs text-slate-400 space-y-1">
-            <p className="font-medium text-slate-300">รหัสเข้าใช้งานเริ่มต้น</p>
-            <p className="font-mono-tabular">
-              Admin: {settings.adminPin} · สถานี 1–6: 0001–0006
-            </p>
           </div>
         </div>
 
@@ -221,8 +198,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ settings, onLogin }) =
                   }}
                   placeholder={
                     selectedMode === 'admin'
-                      ? `กรอกรหัส Admin (ค่าเริ่มต้น ${settings.adminPin})`
-                      : `กรอกรหัสสถานี ${selectedStation} (ค่าเริ่มต้น ${settings.stationPins[selectedStation]})`
+                      ? 'กรอกรหัสผ่านผู้ดูแลระบบ'
+                      : `กรอกรหัสผ่านสถานีที่ ${selectedStation}`
                   }
                   className="w-full pl-10 pr-4 py-2.5 text-sm font-mono-tabular border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700 focus:border-emerald-700"
                 />
@@ -236,20 +213,13 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ settings, onLogin }) =
               </div>
             )}
 
-            <div className="flex flex-col sm:flex-row gap-3 pt-1">
+            <div className="pt-1">
               <button
                 type="submit"
-                className="flex-1 py-2.5 px-4 bg-emerald-800 hover:bg-emerald-900 text-white text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
+                className="w-full py-2.5 px-4 bg-emerald-800 hover:bg-emerald-900 text-white text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
               >
                 <span>เข้าสู่ระบบ</span>
                 <ArrowRight className="w-4 h-4" />
-              </button>
-              <button
-                type="button"
-                onClick={handleQuickDemoFill}
-                className="py-2.5 px-4 bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 text-sm font-medium rounded-lg transition-colors whitespace-nowrap"
-              >
-                เข้าใช้งานทันที (รหัสเริ่มต้น)
               </button>
             </div>
           </form>
