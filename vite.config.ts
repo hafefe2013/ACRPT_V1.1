@@ -6,6 +6,8 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    base: '/ACRPT_V1.1/',
+    
     plugins: [
       react(),
       tailwindcss(),
