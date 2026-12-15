@@ -1,0 +1,287 @@
+import React, { useState } from 'react';
+import {
+  ShieldCheck,
+  ClipboardList,
+  FileBarChart2,
+  Table2,
+  Settings,
+  LogOut,
+  Users,
+  Menu,
+  X,
+} from 'lucide-react';
+import { useAcrptStore } from './store/useAcrptStore';
+import { LoginScreen } from './components/LoginScreen';
+import { AdminDashboard } from './components/AdminDashboard';
+import { StationTerminal } from './components/StationTerminal';
+import { SummaryReport } from './components/SummaryReport';
+import { ScoringTableView } from './components/ScoringTableView';
+import { AdminSettingsView } from './components/AdminSettingsView';
+import { StationId, UserRole } from './types/acrpt';
+
+type AdminTab = 'queue' | 'station' | 'report' | 'criteria' | 'settings';
+type StationTab = 'terminal' | 'criteria';
+
+export default function App() {
+  const {
+    examinees,
+    settings,
+    addExaminee,
+    updateExaminee,
+    deleteExaminee,
+    resequenceQueues,
+    recordStationScore,
+    clearStationScore,
+    updateSettings,
+    resetToEmptySession,
+    loadSampleData,
+    importJsonBackup,
+    exportCsvReport,
+    exportExcelReport,
+  } = useAcrptStore();
+
+  const [currentUser, setCurrentUser] = useState<UserRole | null>(null);
+  const [adminTab, setAdminTab] = useState<AdminTab>('queue');
+  const [stationTab, setStationTab] = useState<StationTab>('terminal');
+  const [adminPreviewStation, setAdminPreviewStation] = useState<StationId>(1);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  if (!currentUser) {
+    return (
+      <LoginScreen
+        settings={settings}
+        onLogin={(role) => {
+          setCurrentUser(role);
+          setAdminTab('queue');
+          setStationTab('terminal');
+        }}
+      />
+    );
+  }
+
+  const isAdmin = currentUser.type === 'admin';
+
+  const breadcrumbText = isAdmin
+    ? adminTab === 'queue'
+      ? 'ผู้ดูแลระบบ / ทะเบียนคิวและกำลังพล'
+      : adminTab === 'station'
+        ? `ผู้ดูแลระบบ / บันทึกผลสถานีที่ ${adminPreviewStation}`
+        : adminTab === 'report'
+          ? 'ผู้ดูแลระบบ / รายงานสรุปผล ACRPT'
+          : adminTab === 'criteria'
+            ? 'ผู้ดูแลระบบ / ตารางเกณฑ์คะแนน ทบ.'
+            : 'ผู้ดูแลระบบ / ตั้งค่าระบบและรหัสผ่าน'
+    : stationTab === 'terminal'
+      ? `สถานีที่ ${currentUser.stationId} / บันทึกผลทดสอบ`
+      : `สถานีที่ ${currentUser.stationId} / ตารางเกณฑ์คะแนน ทบ.`;
+
+  const navItems = isAdmin
+    ? [
+        { id: 'queue' as const, label: 'ทะเบียนคิวและกำลังพล', icon: Users },
+        { id: 'station' as const, label: 'บันทึกผลรายสถานี (1–6)', icon: ClipboardList },
+        { id: 'report' as const, label: 'รายงานสรุปผล ACRPT', icon: FileBarChart2 },
+        { id: 'criteria' as const, label: 'ตารางเกณฑ์คะแนน ทบ.', icon: Table2 },
+        { id: 'settings' as const, label: 'ตั้งค่าระบบและรหัสผ่าน', icon: Settings },
+      ]
+    : [
+        { id: 'terminal' as const, label: `สถานีที่ ${currentUser.stationId} · ลงผล`, icon: ClipboardList },
+        { id: 'criteria' as const, label: 'ตารางเกณฑ์คะแนน ทบ.', icon: Table2 },
+      ];
+
+  const handleJumpToStation = (stationId: StationId) => {
+    setAdminPreviewStation(stationId);
+    setAdminTab('station');
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+      {/* Sidebar Navigation */}
+      <aside
+        className={`no-print fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col justify-between transform transition-transform lg:static lg:translate-x-0 ${
+          mobileMenuOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div>
+          <div className="px-5 py-5 border-b border-slate-800 flex items-center justify-between">
+            <div className="flex items-center gap-2.5">
+              <div className="w-8 h-8 rounded-lg bg-emerald-700 flex items-center justify-center shrink-0">
+                <ShieldCheck className="w-4 h-4 text-white" />
+              </div>
+              <span className="text-base font-bold tracking-tight text-white whitespace-nowrap">
+                ทบ. ACRPT
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(false)}
+              className="lg:hidden p-1 text-slate-400 hover:text-white"
+              aria-label="ปิดเมนู"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="px-5 py-4 border-b border-slate-800/80 text-xs">
+            <div className="text-slate-400">ผู้ใช้งานปัจจุบัน</div>
+            <div className="font-semibold text-white mt-0.5 truncate">{currentUser.label}</div>
+            <div className="text-slate-400 mt-0.5 truncate">{settings.unitName}</div>
+          </div>
+
+          <nav className="p-3 space-y-1">
+            {navItems.map((item) => {
+              const Icon = item.icon;
+              const active = isAdmin ? adminTab === item.id : stationTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    if (isAdmin) {
+                      setAdminTab(item.id as AdminTab);
+                    } else {
+                      setStationTab(item.id as StationTab);
+                    }
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full flex items-center gap-3 px-3.5 py-2.5 rounded-lg text-sm font-medium transition-colors whitespace-nowrap ${
+                    active
+                      ? 'bg-emerald-800 text-white'
+                      : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                  }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" />
+                  <span className="truncate">{item.label}</span>
+                </button>
+              );
+            })}
+          </nav>
+        </div>
+
+        <div className="p-4 border-t border-slate-800">
+          <button
+            type="button"
+            onClick={() => setCurrentUser(null)}
+            className="w-full px-3.5 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
+          >
+            <LogOut className="w-4 h-4 shrink-0" />
+            <span>สลับบทบาท / ออกจากระบบ</span>
+          </button>
+        </div>
+      </aside>
+
+      {/* Mobile Overlay */}
+      {mobileMenuOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-slate-900/50 lg:hidden no-print"
+          onClick={() => setMobileMenuOpen(false)}
+        />
+      )}
+
+      {/* Main Content Shell */}
+      <div className="flex-1 flex flex-col min-w-0">
+        {/* Top Bar Contract: Breadcrumb on left, 1 Primary Action on right */}
+        <header className="no-print bg-white border-b border-slate-200 px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8 shrink-0">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileMenuOpen(true)}
+              className="lg:hidden p-2 -ml-2 text-slate-600 hover:text-slate-900 rounded-lg hover:bg-slate-100"
+              aria-label="เปิดเมนู"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <h1 className="text-sm font-semibold text-slate-800 truncate">{breadcrumbText}</h1>
+          </div>
+
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setCurrentUser(null)}
+              className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              <span>เปลี่ยนผู้ใช้งาน</span>
+            </button>
+          </div>
+        </header>
+
+        {/* Workspace Viewport */}
+        <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-[1400px] w-full mx-auto">
+          {isAdmin ? (
+            <>
+              {adminTab === 'queue' && (
+                <AdminDashboard
+                  examinees={examinees}
+                  settings={settings}
+                  onAddExaminee={addExaminee}
+                  onUpdateExaminee={updateExaminee}
+                  onDeleteExaminee={deleteExaminee}
+                  onResequenceQueues={resequenceQueues}
+                  onClearStationScore={clearStationScore}
+                  onJumpToStation={handleJumpToStation}
+                  onExportExcel={exportExcelReport}
+                />
+              )}
+              {adminTab === 'station' && (
+                <StationTerminal
+                  stationId={adminPreviewStation}
+                  examinees={examinees}
+                  settings={settings}
+                  operatorLabel={`Admin (สถานี ${adminPreviewStation})`}
+                  isAdminPreview
+                  onChangeStationPreview={setAdminPreviewStation}
+                  onRecordScore={recordStationScore}
+                  onClearScore={clearStationScore}
+                />
+              )}
+              {adminTab === 'report' && (
+                <SummaryReport
+                  examinees={examinees}
+                  settings={settings}
+                  onExportCsv={exportCsvReport}
+                  onExportExcel={exportExcelReport}
+                />
+              )}
+              {adminTab === 'criteria' && (
+                <ScoringTableView
+                  station5Mode={settings.station5Mode}
+                  minStationScore={settings.minStationScore}
+                />
+              )}
+              {adminTab === 'settings' && (
+                <AdminSettingsView
+                  settings={settings}
+                  examinees={examinees}
+                  onUpdateSettings={updateSettings}
+                  onResetEmpty={resetToEmptySession}
+                  onLoadSample={loadSampleData}
+                  onImportJson={importJsonBackup}
+                />
+              )}
+            </>
+          ) : (
+            <>
+              {stationTab === 'terminal' && (
+                <StationTerminal
+                  stationId={currentUser.stationId}
+                  examinees={examinees}
+                  settings={settings}
+                  operatorLabel={currentUser.label}
+                  onRecordScore={recordStationScore}
+                  onClearScore={clearStationScore}
+                />
+              )}
+              {stationTab === 'criteria' && (
+                <ScoringTableView
+                  station5Mode={settings.station5Mode}
+                  initialStation={currentUser.stationId}
+                  minStationScore={settings.minStationScore}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
+    </div>
+  );
+}
