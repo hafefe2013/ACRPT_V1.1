@@ -39,6 +39,7 @@ export default function App() {
     importJsonBackup,
     exportCsvReport,
     exportExcelReport,
+    createShareLink,
   } = useAcrptStore();
 
   const [currentUser, setCurrentUser] = useState<UserRole | null>(null);
@@ -252,6 +253,7 @@ const testSupabase = async () => {
                   onClearStationScore={clearStationScore}
                   onJumpToStation={handleJumpToStation}
                   onExportExcel={exportExcelReport}
+                  onCreateShareLink={createShareLink}
                 />
               )}
               {adminTab === 'station' && (
@@ -288,6 +290,7 @@ const testSupabase = async () => {
                   onResetEmpty={resetToEmptySession}
                   onLoadSample={loadSampleData}
                   onImportJson={importJsonBackup}
+                  onCreateShareLink={createShareLink}
                 />
               )}
             </>

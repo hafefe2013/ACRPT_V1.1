@@ -11,6 +11,8 @@ import {
   Clock,
   CircleDashed,
   FileSpreadsheet,
+  Link2,
+  Check,
 } from 'lucide-react';
 import { getAgeBracket, getStations, summarizeExaminee } from '../data/acrptScoring';
 import { Examinee, Gender, StationId, TestSettings } from '../types/acrpt';
@@ -56,6 +58,7 @@ interface AdminDashboardProps {
   onClearStationScore: (examineeId: string, stationId: StationId) => void;
   onJumpToStation: (stationId: StationId) => void;
   onExportExcel: () => void;
+  onCreateShareLink: () => Promise<string>;
 }
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
@@ -68,6 +71,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onClearStationScore,
   onJumpToStation,
   onExportExcel,
+  onCreateShareLink,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'passed' | 'failed' | 'testing' | 'waiting'>('all');
@@ -75,6 +79,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [editingExaminee, setEditingExaminee] = useState<Examinee | null>(null);
   const [inspectExamineeId, setInspectExamineeId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [shareCopied, setShareCopied] = useState(false);
+
+  const handleCopyShareLink = async () => {
+    try {
+      const url = await onCreateShareLink();
+      await navigator.clipboard.writeText(url);
+      setShareCopied(true);
+      window.setTimeout(() => setShareCopied(false), 3000);
+    } catch (err) {
+      console.error('Failed to copy share link:', err);
+    }
+  };
 
   const stations = getStations(settings.station5Mode);
 
@@ -354,6 +370,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleCopyShareLink}
+              className={`px-3.5 py-2 text-xs font-medium border rounded-lg flex items-center gap-1.5 whitespace-nowrap transition-colors ${
+                shareCopied
+                  ? 'text-emerald-900 bg-emerald-100 border-emerald-300'
+                  : 'text-slate-700 bg-white border-slate-300 hover:bg-slate-50'
+              }`}
+              title="คัดลอกลิงก์ที่มีข้อมูลรายชื่อ คะแนน และการตั้งค่าทั้งหมดติดไปด้วย"
+            >
+              {shareCopied ? <Check className="w-4 h-4 text-emerald-700" /> : <Link2 className="w-4 h-4" />}
+              <span>{shareCopied ? 'คัดลอกลิงก์แล้ว' : 'แชร์ลิงก์พร้อมข้อมูล'}</span>
+            </button>
             <button
               type="button"
               onClick={onExportExcel}

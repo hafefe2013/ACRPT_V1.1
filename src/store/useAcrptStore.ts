@@ -1,11 +1,108 @@
-import { supabase } from '../supabase';
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
-import { calculateStationPoints, formatRawValue, getStations, summarizeExaminee } from '../data/acrptScoring';
+import { supabase } from '../supabase';
+import {
+  calculateStationPoints,
+  formatRawValue,
+  getRawValueForPoints,
+  getStations,
+  summarizeExaminee,
+} from '../data/acrptScoring';
 import { createInitialSeedState, DEFAULT_SETTINGS } from '../data/seedData';
-import { AcrptAppState, Examinee, Gender, StationId, TestSettings } from '../types/acrpt';
+import { AcrptAppState, Examinee, Gender, StationId, StationRecord, TestSettings } from '../types/acrpt';
+import { decodeStateFromHash, encodeStateToShareUrl } from '../utils/shareLink';
 
 const STORAGE_KEY = 'rta_acrpt_system_state_v1';
+
+interface SupabaseExamineeRow {
+  id?: number;
+  queue_no: number;
+  rank: string;
+  first_name: string;
+  last_name: string;
+  unit: string;
+  gender: Gender;
+  age: number;
+  weight_kg?: number | null;
+  height_cm?: number | null;
+  waist_inches?: number | null;
+  station1?: number | null;
+  station2?: number | null;
+  station3?: number | null;
+  station4?: number | null;
+  station5?: number | null;
+  station6?: number | null;
+  total_score?: number | null;
+  result?: string | null;
+  created_at?: string | null;
+}
+
+function toSupabaseExamineeRow(ex: Examinee, settings: TestSettings): SupabaseExamineeRow {
+  const summary = summarizeExaminee(ex, settings);
+  return {
+    queue_no: ex.queueNo,
+    rank: ex.rank,
+    first_name: ex.firstName,
+    last_name: ex.lastName,
+    unit: ex.unit || '-',
+    gender: ex.gender,
+    age: ex.age,
+    weight_kg: ex.weightKg !== undefined ? Math.round(ex.weightKg) : null,
+    height_cm: ex.heightCm !== undefined ? Math.round(ex.heightCm) : null,
+    waist_inches: ex.waistInches !== undefined ? Math.round(ex.waistInches) : null,
+    station1: ex.scores[1]?.points ?? null,
+    station2: ex.scores[2]?.points ?? null,
+    station3: ex.scores[3]?.points ?? null,
+    station4: ex.scores[4]?.points ?? null,
+    station5: ex.scores[5]?.points ?? null,
+    station6: ex.scores[6]?.points ?? null,
+    total_score: summary.totalPoints,
+    result: summary.statusLabel,
+  };
+}
+
+function fromSupabaseExamineeRow(
+  row: SupabaseExamineeRow,
+  settings: TestSettings,
+  existingLocal?: Examinee
+): Examinee {
+  const gender: Gender = row.gender === 'female' ? 'female' : 'male';
+  const scores: Partial<Record<StationId, StationRecord>> = {};
+
+  ([1, 2, 3, 4, 5, 6] as StationId[]).forEach((sid) => {
+    const pts = row[`station${sid}` as keyof SupabaseExamineeRow];
+    if (typeof pts === 'number') {
+      const localRec = existingLocal?.scores[sid];
+      if (localRec && localRec.points === pts) {
+        scores[sid] = localRec;
+      } else {
+        scores[sid] = {
+          rawValue: getRawValueForPoints(sid, pts, gender, row.age, settings.station5Mode),
+          points: pts,
+          recordedBy: `สถานี ${sid}`,
+          recordedAt: row.created_at || new Date().toISOString(),
+        };
+      }
+    }
+  });
+
+  return {
+    id: `sb-${row.id}`,
+    queueNo: row.queue_no,
+    rank: row.rank,
+    firstName: row.first_name,
+    lastName: row.last_name,
+    unit: row.unit || '-',
+    isocUnit: existingLocal?.isocUnit || '-',
+    gender,
+    age: row.age,
+    weightKg: row.weight_kg ?? existingLocal?.weightKg,
+    heightCm: row.height_cm ?? existingLocal?.heightCm,
+    waistInches: row.waist_inches ?? existingLocal?.waistInches,
+    createdAt: row.created_at || existingLocal?.createdAt || new Date().toISOString(),
+    scores,
+  };
+}
 
 function loadStateFromStorage(): AcrptAppState {
   try {
@@ -95,12 +192,114 @@ function loadStateFromStorage(): AcrptAppState {
   }
 }
 
+async function syncExamineeToSupabase(
+  ex: Examinee,
+  settings: TestSettings,
+  onAssignedId?: (oldId: string, newId: string) => void
+) {
+  const row = toSupabaseExamineeRow(ex, settings);
+
+  if (ex.id.startsWith('sb-')) {
+    const numericId = Number(ex.id.slice(3));
+    const { error } = await supabase
+      .from('acrpt_examinees')
+      .update(row)
+      .eq('id', numericId);
+    if (error) {
+      console.error('Supabase update examinee error:', error);
+    }
+    return;
+  }
+
+  // Try matching existing row by queue_no + name first
+  const { data: existing, error: findErr } = await supabase
+    .from('acrpt_examinees')
+    .select('id')
+    .eq('queue_no', ex.queueNo)
+    .eq('first_name', ex.firstName)
+    .eq('last_name', ex.lastName)
+    .limit(1);
+
+  if (!findErr && existing && existing.length > 0) {
+    const dbId = existing[0].id as number;
+    const { error } = await supabase.from('acrpt_examinees').update(row).eq('id', dbId);
+    if (error) {
+      console.error('Supabase update matched examinee error:', error);
+    } else if (onAssignedId) {
+      onAssignedId(ex.id, `sb-${dbId}`);
+    }
+    return;
+  }
+
+  // Try insert with returning id; fall back to plain insert if SELECT policy is restricted
+  const { data: inserted, error: insertWithSelectErr } = await supabase
+    .from('acrpt_examinees')
+    .insert([row])
+    .select('id')
+    .single();
+
+  if (!insertWithSelectErr && inserted?.id) {
+    if (onAssignedId) {
+      onAssignedId(ex.id, `sb-${inserted.id}`);
+    }
+    return;
+  }
+
+  if (insertWithSelectErr) {
+    const { error: plainInsertErr } = await supabase.from('acrpt_examinees').insert([row]);
+    if (plainInsertErr) {
+      console.error('Supabase insert examinee error:', plainInsertErr);
+    }
+  }
+}
+
+async function upsertExamineesToSupabase(examinees: Examinee[], settings: TestSettings) {
+  for (const ex of examinees) {
+    await syncExamineeToSupabase(ex, settings);
+  }
+}
+
+async function deleteExamineeFromSupabase(ex: Examinee) {
+  const query = ex.id.startsWith('sb-')
+    ? supabase.from('acrpt_examinees').delete().eq('id', Number(ex.id.slice(3)))
+    : supabase
+        .from('acrpt_examinees')
+        .delete()
+        .eq('queue_no', ex.queueNo)
+        .eq('first_name', ex.firstName)
+        .eq('last_name', ex.lastName);
+  const { error } = await query;
+  if (error) {
+    console.error('Supabase delete examinee error:', error);
+  }
+}
+
+async function upsertSettingsToSupabase(settings: TestSettings) {
+  const { error } = await supabase
+    .from('acrpt_settings')
+    .upsert(
+      {
+        id: 'default',
+        settings,
+        updated_at: new Date().toISOString(),
+      },
+      { onConflict: 'id' }
+    );
+  // Ignore 404/42P01 if acrpt_settings table hasn't been created yet
+  if (error && error.code !== 'PGRST205' && error.code !== '42P01') {
+    console.error('Supabase upsert settings error:', error);
+  }
+}
+
 export function useAcrptStore() {
   const [state, setState] = useState<AcrptAppState>(() => loadStateFromStorage());
+  const stateRef = useRef<AcrptAppState>(state);
+  stateRef.current = state;
 
   const persistState = useCallback((updater: (prev: AcrptAppState) => AcrptAppState) => {
     setState((prev) => {
       const next = updater(prev);
+      stateRef.current = next;
       try {
         localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
       } catch (err) {
@@ -109,6 +308,103 @@ export function useAcrptStore() {
       return next;
     });
   }, []);
+
+  const syncFromSupabase = useCallback(async () => {
+    try {
+      const examRes = await supabase
+        .from('acrpt_examinees')
+        .select('*')
+        .order('queue_no', { ascending: true });
+
+      const hasRemoteExaminees = !examRes.error && Array.isArray(examRes.data);
+      if (hasRemoteExaminees && examRes.data.length > 0) {
+        persistState((prev) => {
+          const remoteExaminees = (examRes.data as SupabaseExamineeRow[])
+            .map((row) => {
+              const localMatch = prev.examinees.find(
+                (e) =>
+                  e.id === `sb-${row.id}` ||
+                  (e.queueNo === row.queue_no &&
+                    e.firstName === row.first_name &&
+                    e.lastName === row.last_name)
+              );
+              return fromSupabaseExamineeRow(row, prev.settings, localMatch);
+            })
+            .sort((a, b) => a.queueNo - b.queueNo);
+          return {
+            ...prev,
+            examinees: remoteExaminees,
+          };
+        });
+      }
+    } catch (err) {
+      console.error('Failed to sync from Supabase:', err);
+    }
+  }, [persistState]);
+
+  useEffect(() => {
+    let active = true;
+
+    const applyHashAndSync = async () => {
+      const shared = await decodeStateFromHash(window.location.hash);
+      if (shared && active) {
+        const normalizedShared: AcrptAppState = {
+          examinees: shared.examinees,
+          settings: {
+            ...DEFAULT_SETTINGS,
+            ...shared.settings,
+            stationPins: {
+              ...DEFAULT_SETTINGS.stationPins,
+              ...(shared.settings?.stationPins ?? {}),
+            },
+          },
+        };
+        persistState(() => normalizedShared);
+        window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        void upsertSettingsToSupabase(normalizedShared.settings);
+        void upsertExamineesToSupabase(normalizedShared.examinees, normalizedShared.settings);
+        return;
+      }
+      await syncFromSupabase();
+    };
+
+    void applyHashAndSync();
+
+    const handleHashChange = () => {
+      void applyHashAndSync();
+    };
+    window.addEventListener('hashchange', handleHashChange);
+
+    const channel = supabase
+      .channel('acrpt-realtime-sync')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'acrpt_examinees' },
+        () => {
+          void syncFromSupabase();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'acrpt_settings' },
+        () => {
+          void syncFromSupabase();
+        }
+      )
+      .subscribe();
+
+    const handleFocus = () => {
+      void syncFromSupabase();
+    };
+    window.addEventListener('focus', handleFocus);
+
+    return () => {
+      active = false;
+      window.removeEventListener('hashchange', handleHashChange);
+      window.removeEventListener('focus', handleFocus);
+      void supabase.removeChannel(channel);
+    };
+  }, [persistState, syncFromSupabase]);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
@@ -141,51 +437,38 @@ export function useAcrptStore() {
       heightCm?: number;
       waistInches?: number;
     }) => {
-      persistState((prev) => {
-        const maxQueue = prev.examinees.reduce((m, e) => Math.max(m, e.queueNo), 0);
-        const queueNo = payload.queueNo && payload.queueNo > 0 ? payload.queueNo : maxQueue + 1;
-        const newItem: Examinee = {
-          id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          queueNo,
-          rank: payload.rank.trim(),
-          firstName: payload.firstName.trim(),
-          lastName: payload.lastName.trim(),
-          unit: payload.unit.trim() || '-',
-          isocUnit: payload.isocUnit?.trim() || '-',
-          gender: payload.gender,
-          age: payload.age,
-          weightKg: payload.weightKg,
-          heightCm: payload.heightCm,
-          waistInches: payload.waistInches,
-          createdAt: new Date().toISOString(),
-          scores: {},
-        };
-        const sorted = [...prev.examinees, newItem].sort((a, b) => a.queueNo - b.queueNo);
-        supabase
-  .from('acrpt_examinees')
-  .insert([
-    {
-      queue_no: queueNo,
-      rank: payload.rank.trim(),
-      first_name: payload.firstName.trim(),
-      last_name: payload.lastName.trim(),
-      unit: payload.unit.trim() || '-',
-      gender: payload.gender,
-      age: payload.age,
-      weight_kg: payload.weightKg ?? null,
-      height_cm: payload.heightCm ?? null,
-      waist_inches: payload.waistInches ?? null,
-      total_score: 0,
-      result: 'รอทดสอบ'
-    }
-  ])
-  .then(({ error }) => {
-    if (error) {
-      console.error('Supabase insert error:', error);
-    }
-  });
-        return { ...prev, examinees: sorted };
-      });
+      const prev = stateRef.current;
+      const maxQueue = prev.examinees.reduce((m, e) => Math.max(m, e.queueNo), 0);
+      const queueNo = payload.queueNo && payload.queueNo > 0 ? payload.queueNo : maxQueue + 1;
+      const newItem: Examinee = {
+        id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        queueNo,
+        rank: payload.rank.trim(),
+        firstName: payload.firstName.trim(),
+        lastName: payload.lastName.trim(),
+        unit: payload.unit.trim() || '-',
+        isocUnit: payload.isocUnit?.trim() || '-',
+        gender: payload.gender,
+        age: payload.age,
+        weightKg: payload.weightKg,
+        heightCm: payload.heightCm,
+        waistInches: payload.waistInches,
+        createdAt: new Date().toISOString(),
+        scores: {},
+      };
+
+      persistState((curr) => ({
+        ...curr,
+        examinees: [...curr.examinees, newItem].sort((a, b) => a.queueNo - b.queueNo),
+      }));
+
+      const assignDbId = (oldId: string, newId: string) => {
+        persistState((curr) => ({
+          ...curr,
+          examinees: curr.examinees.map((e) => (e.id === oldId ? { ...e, id: newId } : e)),
+        }));
+      };
+      void syncExamineeToSupabase(newItem, prev.settings, assignDbId);
     },
     [persistState]
   );
@@ -210,11 +493,13 @@ export function useAcrptStore() {
         >
       >
     ) => {
+      let updatedItem: Examinee | null = null;
+      const settings = stateRef.current.settings;
+
       persistState((prev) => {
         const nextList = prev.examinees.map((ex) => {
           if (ex.id !== id) return ex;
           const updated = { ...ex, ...patch };
-          // Recalculate station points if age or gender changed
           if (patch.age !== undefined || patch.gender !== undefined) {
             const newScores = { ...updated.scores };
             ([1, 2, 3, 4, 5, 6] as StationId[]).forEach((sid) => {
@@ -234,32 +519,44 @@ export function useAcrptStore() {
             });
             updated.scores = newScores;
           }
+          updatedItem = updated;
           return updated;
         });
         nextList.sort((a, b) => a.queueNo - b.queueNo);
         return { ...prev, examinees: nextList };
       });
+
+      if (updatedItem) {
+        void upsertExamineesToSupabase([updatedItem], settings);
+      }
     },
     [persistState]
   );
 
   const deleteExaminee = useCallback(
     (id: string) => {
+      const target = stateRef.current.examinees.find((ex) => ex.id === id);
       persistState((prev) => ({
         ...prev,
         examinees: prev.examinees.filter((ex) => ex.id !== id),
       }));
+      if (target) {
+        void deleteExamineeFromSupabase(target);
+      }
     },
     [persistState]
   );
 
   const resequenceQueues = useCallback(() => {
+    let sortedList: Examinee[] = [];
+    const settings = stateRef.current.settings;
     persistState((prev) => {
-      const sorted = [...prev.examinees]
+      sortedList = [...prev.examinees]
         .sort((a, b) => a.queueNo - b.queueNo)
         .map((ex, index) => ({ ...ex, queueNo: index + 1 }));
-      return { ...prev, examinees: sorted };
+      return { ...prev, examinees: sortedList };
     });
+    void upsertExamineesToSupabase(sortedList, settings);
   }, [persistState]);
 
   const recordStationScore = useCallback(
@@ -270,6 +567,9 @@ export function useAcrptStore() {
       recordedBy: string,
       note?: string
     ) => {
+      let updatedItem: Examinee | null = null;
+      const settings = stateRef.current.settings;
+
       persistState((prev) => {
         const examinees = prev.examinees.map((ex) => {
           if (ex.id !== examineeId) return ex;
@@ -280,7 +580,7 @@ export function useAcrptStore() {
             ex.age,
             prev.settings.station5Mode
           );
-          return {
+          const nextEx: Examinee = {
             ...ex,
             scores: {
               ...ex.scores,
@@ -293,32 +593,51 @@ export function useAcrptStore() {
               },
             },
           };
+          updatedItem = nextEx;
+          return nextEx;
         });
         return { ...prev, examinees };
       });
+
+      if (updatedItem) {
+        void upsertExamineesToSupabase([updatedItem], settings);
+      }
     },
     [persistState]
   );
 
   const clearStationScore = useCallback(
     (examineeId: string, stationId: StationId) => {
+      let updatedItem: Examinee | null = null;
+      const settings = stateRef.current.settings;
+
       persistState((prev) => ({
         ...prev,
         examinees: prev.examinees.map((ex) => {
           if (ex.id !== examineeId) return ex;
           const nextScores = { ...ex.scores };
           delete nextScores[stationId];
-          return { ...ex, scores: nextScores };
+          const nextEx = { ...ex, scores: nextScores };
+          updatedItem = nextEx;
+          return nextEx;
         }),
       }));
+
+      if (updatedItem) {
+        void upsertExamineesToSupabase([updatedItem], settings);
+      }
     },
     [persistState]
   );
 
   const updateSettings = useCallback(
     (patch: Partial<TestSettings>) => {
+      let finalSettings: TestSettings = stateRef.current.settings;
+      let recalculatedExaminees: Examinee[] | null = null;
+
       persistState((prev) => {
         const nextSettings = { ...prev.settings, ...patch };
+        finalSettings = nextSettings;
         let nextExaminees = prev.examinees;
         if (patch.station5Mode && patch.station5Mode !== prev.settings.station5Mode) {
           nextExaminees = prev.examinees.map((ex) => {
@@ -341,26 +660,44 @@ export function useAcrptStore() {
               },
             };
           });
+          recalculatedExaminees = nextExaminees;
         }
         return { examinees: nextExaminees, settings: nextSettings };
       });
+
+      void upsertSettingsToSupabase(finalSettings);
+      if (recalculatedExaminees) {
+        void upsertExamineesToSupabase(recalculatedExaminees, finalSettings);
+      }
     },
     [persistState]
   );
 
   const resetToEmptySession = useCallback(() => {
+    const settings = stateRef.current.settings;
     persistState((prev) => ({
       ...prev,
       examinees: [],
     }));
+    void (async () => {
+      await upsertSettingsToSupabase(settings);
+      const { error } = await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
+      if (error) console.error('Supabase clear examinees error:', error);
+    })();
   }, [persistState]);
 
   const loadSampleData = useCallback(() => {
     const seed = createInitialSeedState();
+    const currentSettings = stateRef.current.settings;
     persistState((prev) => ({
       ...prev,
       examinees: seed.examinees,
     }));
+    void (async () => {
+      await upsertSettingsToSupabase(currentSettings);
+      await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
+      await upsertExamineesToSupabase(seed.examinees, currentSettings);
+    })();
   }, [persistState]);
 
   const importJsonBackup = useCallback(
@@ -371,6 +708,11 @@ export function useAcrptStore() {
           return { ok: false, message: 'รูปแบบไฟล์ JSON ไม่ถูกต้อง' };
         }
         persistState(() => parsed);
+        void (async () => {
+          await upsertSettingsToSupabase(parsed.settings);
+          await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
+          await upsertExamineesToSupabase(parsed.examinees, parsed.settings);
+        })();
         return { ok: true, message: `นำเข้าข้อมูลกำลังพล ${parsed.examinees.length} นายเรียบร้อยแล้ว` };
       } catch {
         return { ok: false, message: 'ไม่สามารถอ่านไฟล์ JSON ได้' };
@@ -473,7 +815,6 @@ export function useAcrptStore() {
       6: 'สถานี 6: วิ่ง 2 กม. (2KR)',
     };
 
-    // Sheet 1: Individual Results
     const metaRows: (string | number)[][] = [
       [state.settings.sessionTitle],
       [
@@ -565,18 +906,18 @@ export function useAcrptStore() {
 
     const ws1 = XLSX.utils.aoa_to_sheet([...metaRows, ...dataRows]);
     ws1['!merges'] = [
-      { s: { r: 0, c: 0 }, e: { r: 0, c: 26 } }, // Title row
-      { s: { r: 1, c: 0 }, e: { r: 1, c: 2 } }, // Unit name
-      { s: { r: 1, c: 3 }, e: { r: 1, c: 5 } }, // Test date
-      { s: { r: 1, c: 6 }, e: { r: 1, c: 13 } }, // Passing criteria
-      { s: { r: 3, c: 0 }, e: { r: 3, c: 11 } }, // ข้อมูลกำลังพล
-      { s: { r: 3, c: 12 }, e: { r: 3, c: 13 } }, // Station 1
-      { s: { r: 3, c: 14 }, e: { r: 3, c: 15 } }, // Station 2
-      { s: { r: 3, c: 16 }, e: { r: 3, c: 17 } }, // Station 3
-      { s: { r: 3, c: 18 }, e: { r: 3, c: 19 } }, // Station 4
-      { s: { r: 3, c: 20 }, e: { r: 3, c: 21 } }, // Station 5
-      { s: { r: 3, c: 22 }, e: { r: 3, c: 23 } }, // Station 6
-      { s: { r: 3, c: 24 }, e: { r: 3, c: 26 } }, // สรุปผลการประเมิน
+      { s: { r: 0, c: 0 }, e: { r: 0, c: 26 } },
+      { s: { r: 1, c: 0 }, e: { r: 1, c: 2 } },
+      { s: { r: 1, c: 3 }, e: { r: 1, c: 5 } },
+      { s: { r: 1, c: 6 }, e: { r: 1, c: 13 } },
+      { s: { r: 3, c: 0 }, e: { r: 3, c: 11 } },
+      { s: { r: 3, c: 12 }, e: { r: 3, c: 13 } },
+      { s: { r: 3, c: 14 }, e: { r: 3, c: 15 } },
+      { s: { r: 3, c: 16 }, e: { r: 3, c: 17 } },
+      { s: { r: 3, c: 18 }, e: { r: 3, c: 19 } },
+      { s: { r: 3, c: 20 }, e: { r: 3, c: 21 } },
+      { s: { r: 3, c: 22 }, e: { r: 3, c: 23 } },
+      { s: { r: 3, c: 24 }, e: { r: 3, c: 26 } },
     ];
     ws1['!rows'] = [{ hpt: 22 }, { hpt: 20 }, { hpt: 10 }, { hpt: 24 }, { hpt: 22 }];
     ws1['!cols'] = [
@@ -609,7 +950,6 @@ export function useAcrptStore() {
       { wch: 18 },
     ];
 
-    // Sheet 2: Cohort & Station Summary
     const completed = sorted.filter((ex) => summarizeExaminee(ex, state.settings).isComplete);
     const passed = completed.filter((ex) => summarizeExaminee(ex, state.settings).passed).length;
     const failed = completed.length - passed;
@@ -659,6 +999,10 @@ export function useAcrptStore() {
     XLSX.writeFile(wb, `ACRPT_${state.settings.unitName}_${safeDate}.xlsx`);
   }, [state]);
 
+  const createShareLink = useCallback(async () => {
+    return encodeStateToShareUrl(stateRef.current);
+  }, []);
+
   return {
     examinees: state.examinees,
     settings: state.settings,
@@ -674,5 +1018,6 @@ export function useAcrptStore() {
     importJsonBackup,
     exportCsvReport,
     exportExcelReport,
+    createShareLink,
   };
 }
