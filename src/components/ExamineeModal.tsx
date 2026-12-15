@@ -139,7 +139,7 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
       setError('กรุณาระบุอายุระหว่าง 14–65 ปี');
       return;
     }
-    if (queueNo < 1) {
+    if (editingExaminee && queueNo < 1) {
       setError('ลำดับคิวต้องมากกว่า 0');
       return;
     }
@@ -172,7 +172,7 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
     }
 
     onSave({
-      queueNo,
+      queueNo: editingExaminee ? queueNo : nextQueueNo,
       rank: finalRank,
       firstName: firstName.trim(),
       lastName: lastName.trim(),
@@ -222,21 +222,39 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4 overflow-y-auto">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-            <div>
-              <label className="block text-xs font-medium text-slate-700 mb-1">
-                ลำดับคิว *
-              </label>
-              <input
-                type="number"
-                min={1}
-                value={queueNo}
-                onChange={(e) => setQueueNo(Number(e.target.value))}
-                className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700"
-              />
-            </div>
+          {editingExaminee ? (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">
+                  ลำดับคิว *
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  value={queueNo}
+                  onChange={(e) => setQueueNo(Number(e.target.value))}
+                  className="w-full px-3 py-2 text-sm font-mono-tabular border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700"
+                />
+              </div>
 
-            <div className="sm:col-span-2">
+              <div className="sm:col-span-2">
+                <label className="block text-xs font-medium text-slate-700 mb-1">ยศ *</label>
+                <select
+                  value={rank}
+                  onChange={(e) => setRank(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white focus:outline-none focus:ring-2 focus:ring-emerald-700"
+                >
+                  {rankOptions.map((r) => (
+                    <option key={r} value={r}>
+                      {r}
+                    </option>
+                  ))}
+                  <option value="__custom__">ระบุยศอื่นๆ...</option>
+                </select>
+              </div>
+            </div>
+          ) : (
+            <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">ยศ *</label>
               <select
                 value={rank}
@@ -251,7 +269,7 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
                 <option value="__custom__">ระบุยศอื่นๆ...</option>
               </select>
             </div>
-          </div>
+          )}
 
           {rank === '__custom__' && (
             <div>
