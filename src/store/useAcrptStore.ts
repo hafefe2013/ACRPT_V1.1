@@ -1,3 +1,4 @@
+import { supabase } from '../supabase';
 import { useCallback, useEffect, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { calculateStationPoints, formatRawValue, getStations, summarizeExaminee } from '../data/acrptScoring';
@@ -160,6 +161,29 @@ export function useAcrptStore() {
           scores: {},
         };
         const sorted = [...prev.examinees, newItem].sort((a, b) => a.queueNo - b.queueNo);
+        supabase
+  .from('acrpt_examinees')
+  .insert([
+    {
+      queue_no: queueNo,
+      rank: payload.rank.trim(),
+      first_name: payload.firstName.trim(),
+      last_name: payload.lastName.trim(),
+      unit: payload.unit.trim() || '-',
+      gender: payload.gender,
+      age: payload.age,
+      weight_kg: payload.weightKg ?? null,
+      height_cm: payload.heightCm ?? null,
+      waist_inches: payload.waistInches ?? null,
+      total_score: 0,
+      result: 'รอทดสอบ'
+    }
+  ])
+  .then(({ error }) => {
+    if (error) {
+      console.error('Supabase insert error:', error);
+    }
+  });
         return { ...prev, examinees: sorted };
       });
     },
