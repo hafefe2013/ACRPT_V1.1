@@ -121,11 +121,6 @@ export const ScoringTableView: React.FC<ScoringTableViewProps> = ({
               : 'ใช้เวลายิ่งน้อยยิ่งได้คะแนนสูง'}{' '}
             · เกณฑ์ผ่านขั้นต่ำรายสถานีปัจจุบัน: {minStationScore}%
           </p>
-          {selectedStation === 2 && (
-            <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5 mt-1.5">
-              หมายเหตุข้อมูลต้นฉบับ ทบ. (หน้า 19): ห้วงอายุ 14–16 ปี ในเอกสารพิมพ์ซ้ำค่าน้ำหนัก กก. ของท่า 10.1 และช่อง 37–41 ปี (ญ. 75%) พิมพ์ 52.0 — ระบบปรับแก้เป็นระยะทางเมตรมาตรฐาน (เทียบเกณฑ์ 27–31 ปี และ 5.2 ม.) เพื่อให้คำนวณคะแนนได้ถูกต้อง
-            </p>
-          )}
         </div>
 
         {/* Official RTA Matrix (10 Age Brackets x 10 Score Columns) */}
