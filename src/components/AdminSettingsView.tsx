@@ -7,12 +7,9 @@ import {
   CheckCircle2,
   AlertCircle,
   Database,
-  Link2,
-  Copy,
 } from 'lucide-react';
 import { getStations } from '../data/acrptScoring';
 import { Examinee, Station5Mode, StationId, TestSettings } from '../types/acrpt';
-import { copyTextToClipboard, SUPABASE_SYNC_SQL } from '../utils/shareLink';
 
 interface AdminSettingsViewProps {
   settings: TestSettings;
@@ -21,7 +18,6 @@ interface AdminSettingsViewProps {
   onResetEmpty: () => void;
   onLoadSample: () => void;
   onImportJson: (jsonText: string) => { ok: boolean; message: string };
-  onCreateShareLink: () => Promise<string>;
 }
 
 export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
@@ -31,7 +27,6 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   onResetEmpty,
   onLoadSample,
   onImportJson,
-  onCreateShareLink,
 }) => {
   const [sessionTitle, setSessionTitle] = useState(settings.sessionTitle);
   const [unitName, setUnitName] = useState(settings.unitName);
@@ -265,45 +260,6 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <button
-            type="button"
-            onClick={async () => {
-              try {
-                const url = await onCreateShareLink();
-                await copyTextToClipboard(url);
-                setFeedback({
-                  type: 'ok',
-                  text: 'คัดลอกลิงก์พร้อมข้อมูลกำลังพลและรหัสผ่านเรียบร้อยแล้ว ส่งให้เครื่องอื่นเปิดใช้งานได้ทันที',
-                });
-              } catch {
-                setFeedback({ type: 'err', text: 'ไม่สามารถคัดลอกลิงก์ได้' });
-              }
-            }}
-            className="px-4 py-2 text-xs font-medium text-emerald-800 bg-emerald-50 border border-emerald-200 rounded-lg hover:bg-emerald-100 flex items-center gap-1.5"
-          >
-            <Link2 className="w-4 h-4" />
-            <span>แชร์ลิงก์พร้อมข้อมูล</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={async () => {
-              try {
-                await copyTextToClipboard(SUPABASE_SYNC_SQL);
-                setFeedback({
-                  type: 'ok',
-                  text: 'คัดลอกคำสั่ง SQL แล้ว นำไปวางและกด Run ใน Supabase > SQL Editor เพื่อเปิดซิงค์ Realtime',
-                });
-              } catch {
-                setFeedback({ type: 'err', text: 'ไม่สามารถคัดลอกคำสั่ง SQL ได้' });
-              }
-            }}
-            className="px-4 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 flex items-center gap-1.5"
-          >
-            <Copy className="w-4 h-4" />
-            <span>คัดลอก SQL เปิดซิงค์ Supabase</span>
-          </button>
-
           <button
             type="button"
             onClick={handleExportJson}

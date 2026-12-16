@@ -100,28 +100,3 @@ export async function copyTextToClipboard(text: string): Promise<void> {
     throw new Error('Clipboard copy failed');
   }
 }
-
-export const SUPABASE_SYNC_SQL = `alter table public.acrpt_examinees
-  add column if not exists client_id text unique,
-  add column if not exists isoc_unit text,
-  add column if not exists scores jsonb default '{}'::jsonb;
-
-create table if not exists public.acrpt_settings (
-  id text primary key,
-  settings jsonb not null,
-  updated_at timestamptz default now()
-);
-
-alter table public.acrpt_examinees enable row level security;
-alter table public.acrpt_settings enable row level security;
-
-drop policy if exists "Allow public access" on public.acrpt_examinees;
-create policy "Allow public access" on public.acrpt_examinees
-  for all to anon, authenticated using (true) with check (true);
-
-drop policy if exists "Allow public access" on public.acrpt_settings;
-create policy "Allow public access" on public.acrpt_settings
-  for all to anon, authenticated using (true) with check (true);
-
-alter publication supabase_realtime add table public.acrpt_examinees;
-alter publication supabase_realtime add table public.acrpt_settings;`;
