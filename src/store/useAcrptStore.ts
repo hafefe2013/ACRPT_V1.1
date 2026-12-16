@@ -253,9 +253,13 @@ async function syncExamineeToSupabase(
   }
 }
 
-async function upsertExamineesToSupabase(examinees: Examinee[], settings: TestSettings) {
+async function upsertExamineesToSupabase(
+  examinees: Examinee[],
+  settings: TestSettings,
+  onAssignedId?: (oldId: string, newId: string) => void
+) {
   for (const ex of examinees) {
-    await syncExamineeToSupabase(ex, settings);
+    await syncExamineeToSupabase(ex, settings, onAssignedId);
   }
 }
 
@@ -296,51 +300,96 @@ export function useAcrptStore() {
   const stateRef = useRef<AcrptAppState>(state);
   stateRef.current = state;
 
-  const persistState = useCallback((updater: (prev: AcrptAppState) => AcrptAppState) => {
-    setState((prev) => {
-      const next = updater(prev);
-      stateRef.current = next;
-      try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      } catch (err) {
-        console.error('Failed to persist state to localStorage', err);
-      }
-      return next;
-    });
+  const isSyncingRef = useRef(false);
+  const lastWriteAtRef = useRef(0);
+
+  const commitState = useCallback((next: AcrptAppState) => {
+    stateRef.current = next;
+    setState(next);
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+    } catch (err) {
+      console.error('Failed to persist state to localStorage', err);
+    }
   }, []);
 
-  const syncFromSupabase = useCallback(async () => {
-    try {
-      const examRes = await supabase
-        .from('acrpt_examinees')
-        .select('*')
-        .order('queue_no', { ascending: true });
+  const persistState = useCallback(
+    (updater: (prev: AcrptAppState) => AcrptAppState) => {
+      const next = updater(stateRef.current);
+      commitState(next);
+      return next;
+    },
+    [commitState]
+  );
 
-      const hasRemoteExaminees = !examRes.error && Array.isArray(examRes.data);
-      if (hasRemoteExaminees && examRes.data.length > 0) {
-        persistState((prev) => {
-          const remoteExaminees = (examRes.data as SupabaseExamineeRow[])
-            .map((row) => {
-              const localMatch = prev.examinees.find(
-                (e) =>
-                  e.id === `sb-${row.id}` ||
-                  (e.queueNo === row.queue_no &&
-                    e.firstName === row.first_name &&
-                    e.lastName === row.last_name)
-              );
-              return fromSupabaseExamineeRow(row, prev.settings, localMatch);
-            })
-            .sort((a, b) => a.queueNo - b.queueNo);
-          return {
+  const assignDbId = useCallback(
+    (oldId: string, newId: string) => {
+      if (oldId === newId) return;
+      persistState((curr) => ({
+        ...curr,
+        examinees: curr.examinees.map((e) => (e.id === oldId ? { ...e, id: newId } : e)),
+      }));
+    },
+    [persistState]
+  );
+
+  const syncFromSupabase = useCallback(
+    async (force = false) => {
+      if (isSyncingRef.current) return;
+      if (!force && Date.now() - lastWriteAtRef.current < 1500) return;
+
+      isSyncingRef.current = true;
+      try {
+        const examRes = await supabase
+          .from('acrpt_examinees')
+          .select('*')
+          .order('queue_no', { ascending: true });
+
+        if (examRes.error || !Array.isArray(examRes.data)) return;
+
+        // Protect against overwriting a brand-new local write that started during this fetch
+        if (!force && Date.now() - lastWriteAtRef.current < 1500) return;
+
+        const prev = stateRef.current;
+
+        if (examRes.data.length === 0) {
+          const hadSyncedRows = prev.examinees.some((e) => e.id.startsWith('sb-'));
+          if (hadSyncedRows && prev.examinees.length > 0) {
+            commitState({
+              ...prev,
+              examinees: [],
+            });
+          }
+          return;
+        }
+
+        const remoteExaminees = (examRes.data as SupabaseExamineeRow[])
+          .map((row) => {
+            const localMatch = prev.examinees.find(
+              (e) =>
+                e.id === `sb-${row.id}` ||
+                (e.queueNo === row.queue_no &&
+                  e.firstName === row.first_name &&
+                  e.lastName === row.last_name)
+            );
+            return fromSupabaseExamineeRow(row, prev.settings, localMatch);
+          })
+          .sort((a, b) => a.queueNo - b.queueNo);
+
+        if (JSON.stringify(prev.examinees) !== JSON.stringify(remoteExaminees)) {
+          commitState({
             ...prev,
             examinees: remoteExaminees,
-          };
-        });
+          });
+        }
+      } catch (err) {
+        console.error('Failed to sync from Supabase:', err);
+      } finally {
+        isSyncingRef.current = false;
       }
-    } catch (err) {
-      console.error('Failed to sync from Supabase:', err);
-    }
-  }, [persistState]);
+    },
+    [commitState]
+  );
 
   useEffect(() => {
     let active = true;
@@ -359,13 +408,22 @@ export function useAcrptStore() {
             },
           },
         };
-        persistState(() => normalizedShared);
-        window.history.replaceState(null, '', window.location.pathname + window.location.search);
-        void upsertSettingsToSupabase(normalizedShared.settings);
-        void upsertExamineesToSupabase(normalizedShared.examinees, normalizedShared.settings);
+        lastWriteAtRef.current = Date.now();
+        commitState(normalizedShared);
+        try {
+          window.history.replaceState(null, '', window.location.pathname + window.location.search);
+        } catch {
+          // Ignore SecurityError inside sandboxed iframes (e.g., Google Apps Script)
+        }
+        await upsertSettingsToSupabase(normalizedShared.settings);
+        await upsertExamineesToSupabase(
+          normalizedShared.examinees,
+          normalizedShared.settings,
+          assignDbId
+        );
         return;
       }
-      await syncFromSupabase();
+      await syncFromSupabase(true);
     };
 
     void applyHashAndSync();
@@ -381,30 +439,43 @@ export function useAcrptStore() {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'acrpt_examinees' },
         () => {
-          void syncFromSupabase();
+          void syncFromSupabase(true);
         }
       )
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'acrpt_settings' },
         () => {
-          void syncFromSupabase();
+          void syncFromSupabase(true);
         }
       )
       .subscribe();
 
-    const handleFocus = () => {
-      void syncFromSupabase();
+    const pollId = window.setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        void syncFromSupabase(false);
+      }
+    }, 3000);
+
+    const handleFocusOrOnline = () => {
+      if (document.visibilityState !== 'hidden') {
+        void syncFromSupabase(true);
+      }
     };
-    window.addEventListener('focus', handleFocus);
+    window.addEventListener('focus', handleFocusOrOnline);
+    window.addEventListener('online', handleFocusOrOnline);
+    document.addEventListener('visibilitychange', handleFocusOrOnline);
 
     return () => {
       active = false;
+      window.clearInterval(pollId);
       window.removeEventListener('hashchange', handleHashChange);
-      window.removeEventListener('focus', handleFocus);
+      window.removeEventListener('focus', handleFocusOrOnline);
+      window.removeEventListener('online', handleFocusOrOnline);
+      document.removeEventListener('visibilitychange', handleFocusOrOnline);
       void supabase.removeChannel(channel);
     };
-  }, [persistState, syncFromSupabase]);
+  }, [assignDbId, commitState, syncFromSupabase]);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
@@ -412,6 +483,7 @@ export function useAcrptStore() {
         try {
           const updated = JSON.parse(event.newValue) as AcrptAppState;
           if (updated && Array.isArray(updated.examinees) && updated.settings) {
+            stateRef.current = updated;
             setState(updated);
           }
         } catch {
@@ -457,20 +529,18 @@ export function useAcrptStore() {
         scores: {},
       };
 
-      persistState((curr) => ({
-        ...curr,
-        examinees: [...curr.examinees, newItem].sort((a, b) => a.queueNo - b.queueNo),
-      }));
+      lastWriteAtRef.current = Date.now();
+      commitState({
+        ...prev,
+        examinees: [...prev.examinees, newItem].sort((a, b) => a.queueNo - b.queueNo),
+      });
 
-      const assignDbId = (oldId: string, newId: string) => {
-        persistState((curr) => ({
-          ...curr,
-          examinees: curr.examinees.map((e) => (e.id === oldId ? { ...e, id: newId } : e)),
-        }));
-      };
-      void syncExamineeToSupabase(newItem, prev.settings, assignDbId);
+      void (async () => {
+        await syncExamineeToSupabase(newItem, prev.settings, assignDbId);
+        await syncFromSupabase(true);
+      })();
     },
-    [persistState]
+    [assignDbId, commitState, syncFromSupabase]
   );
 
   const updateExaminee = useCallback(
@@ -493,11 +563,11 @@ export function useAcrptStore() {
         >
       >
     ) => {
+      const prev = stateRef.current;
       let updatedItem: Examinee | null = null;
-      const settings = stateRef.current.settings;
 
-      persistState((prev) => {
-        const nextList = prev.examinees.map((ex) => {
+      const nextList = prev.examinees
+        .map((ex) => {
           if (ex.id !== id) return ex;
           const updated = { ...ex, ...patch };
           if (patch.age !== undefined || patch.gender !== undefined) {
@@ -521,43 +591,58 @@ export function useAcrptStore() {
           }
           updatedItem = updated;
           return updated;
-        });
-        nextList.sort((a, b) => a.queueNo - b.queueNo);
-        return { ...prev, examinees: nextList };
-      });
+        })
+        .sort((a, b) => a.queueNo - b.queueNo);
+
+      lastWriteAtRef.current = Date.now();
+      commitState({ ...prev, examinees: nextList });
 
       if (updatedItem) {
-        void upsertExamineesToSupabase([updatedItem], settings);
+        const target = updatedItem;
+        void (async () => {
+          await syncExamineeToSupabase(target, prev.settings, assignDbId);
+          await syncFromSupabase(true);
+        })();
       }
     },
-    [persistState]
+    [assignDbId, commitState, syncFromSupabase]
   );
 
   const deleteExaminee = useCallback(
     (id: string) => {
-      const target = stateRef.current.examinees.find((ex) => ex.id === id);
-      persistState((prev) => ({
+      const prev = stateRef.current;
+      const target = prev.examinees.find((ex) => ex.id === id);
+
+      lastWriteAtRef.current = Date.now();
+      commitState({
         ...prev,
         examinees: prev.examinees.filter((ex) => ex.id !== id),
-      }));
+      });
+
       if (target) {
-        void deleteExamineeFromSupabase(target);
+        void (async () => {
+          await deleteExamineeFromSupabase(target);
+          await syncFromSupabase(true);
+        })();
       }
     },
-    [persistState]
+    [commitState, syncFromSupabase]
   );
 
   const resequenceQueues = useCallback(() => {
-    let sortedList: Examinee[] = [];
-    const settings = stateRef.current.settings;
-    persistState((prev) => {
-      sortedList = [...prev.examinees]
-        .sort((a, b) => a.queueNo - b.queueNo)
-        .map((ex, index) => ({ ...ex, queueNo: index + 1 }));
-      return { ...prev, examinees: sortedList };
-    });
-    void upsertExamineesToSupabase(sortedList, settings);
-  }, [persistState]);
+    const prev = stateRef.current;
+    const sortedList = [...prev.examinees]
+      .sort((a, b) => a.queueNo - b.queueNo)
+      .map((ex, index) => ({ ...ex, queueNo: index + 1 }));
+
+    lastWriteAtRef.current = Date.now();
+    commitState({ ...prev, examinees: sortedList });
+
+    void (async () => {
+      await upsertExamineesToSupabase(sortedList, prev.settings, assignDbId);
+      await syncFromSupabase(true);
+    })();
+  }, [assignDbId, commitState, syncFromSupabase]);
 
   const recordStationScore = useCallback(
     (
@@ -567,114 +652,125 @@ export function useAcrptStore() {
       recordedBy: string,
       note?: string
     ) => {
+      const prev = stateRef.current;
       let updatedItem: Examinee | null = null;
-      const settings = stateRef.current.settings;
 
-      persistState((prev) => {
-        const examinees = prev.examinees.map((ex) => {
-          if (ex.id !== examineeId) return ex;
-          const points = calculateStationPoints(
-            stationId,
-            rawValue,
-            ex.gender,
-            ex.age,
-            prev.settings.station5Mode
-          );
-          const nextEx: Examinee = {
-            ...ex,
-            scores: {
-              ...ex.scores,
-              [stationId]: {
-                rawValue,
-                points,
-                recordedBy,
-                recordedAt: new Date().toISOString(),
-                note: note?.trim() || undefined,
-              },
+      const nextExaminees = prev.examinees.map((ex) => {
+        if (ex.id !== examineeId) return ex;
+        const points = calculateStationPoints(
+          stationId,
+          rawValue,
+          ex.gender,
+          ex.age,
+          prev.settings.station5Mode
+        );
+        const nextEx: Examinee = {
+          ...ex,
+          scores: {
+            ...ex.scores,
+            [stationId]: {
+              rawValue,
+              points,
+              recordedBy,
+              recordedAt: new Date().toISOString(),
+              note: note?.trim() || undefined,
             },
-          };
-          updatedItem = nextEx;
-          return nextEx;
-        });
-        return { ...prev, examinees };
+          },
+        };
+        updatedItem = nextEx;
+        return nextEx;
       });
 
+      lastWriteAtRef.current = Date.now();
+      commitState({ ...prev, examinees: nextExaminees });
+
       if (updatedItem) {
-        void upsertExamineesToSupabase([updatedItem], settings);
+        const target = updatedItem;
+        void (async () => {
+          await syncExamineeToSupabase(target, prev.settings, assignDbId);
+          await syncFromSupabase(true);
+        })();
       }
     },
-    [persistState]
+    [assignDbId, commitState, syncFromSupabase]
   );
 
   const clearStationScore = useCallback(
     (examineeId: string, stationId: StationId) => {
+      const prev = stateRef.current;
       let updatedItem: Examinee | null = null;
-      const settings = stateRef.current.settings;
 
-      persistState((prev) => ({
-        ...prev,
-        examinees: prev.examinees.map((ex) => {
-          if (ex.id !== examineeId) return ex;
-          const nextScores = { ...ex.scores };
-          delete nextScores[stationId];
-          const nextEx = { ...ex, scores: nextScores };
-          updatedItem = nextEx;
-          return nextEx;
-        }),
-      }));
+      const nextExaminees = prev.examinees.map((ex) => {
+        if (ex.id !== examineeId) return ex;
+        const nextScores = { ...ex.scores };
+        delete nextScores[stationId];
+        const nextEx = { ...ex, scores: nextScores };
+        updatedItem = nextEx;
+        return nextEx;
+      });
+
+      lastWriteAtRef.current = Date.now();
+      commitState({ ...prev, examinees: nextExaminees });
 
       if (updatedItem) {
-        void upsertExamineesToSupabase([updatedItem], settings);
+        const target = updatedItem;
+        void (async () => {
+          await syncExamineeToSupabase(target, prev.settings, assignDbId);
+          await syncFromSupabase(true);
+        })();
       }
     },
-    [persistState]
+    [assignDbId, commitState, syncFromSupabase]
   );
 
   const updateSettings = useCallback(
     (patch: Partial<TestSettings>) => {
-      let finalSettings: TestSettings = stateRef.current.settings;
+      const prev = stateRef.current;
+      const nextSettings = { ...prev.settings, ...patch };
+      let nextExaminees = prev.examinees;
       let recalculatedExaminees: Examinee[] | null = null;
 
-      persistState((prev) => {
-        const nextSettings = { ...prev.settings, ...patch };
-        finalSettings = nextSettings;
-        let nextExaminees = prev.examinees;
-        if (patch.station5Mode && patch.station5Mode !== prev.settings.station5Mode) {
-          nextExaminees = prev.examinees.map((ex) => {
-            const s5 = ex.scores[5];
-            if (!s5) return ex;
-            return {
-              ...ex,
-              scores: {
-                ...ex.scores,
-                5: {
-                  ...s5,
-                  points: calculateStationPoints(
-                    5,
-                    s5.rawValue,
-                    ex.gender,
-                    ex.age,
-                    nextSettings.station5Mode
-                  ),
-                },
+      if (patch.station5Mode && patch.station5Mode !== prev.settings.station5Mode) {
+        nextExaminees = prev.examinees.map((ex) => {
+          const s5 = ex.scores[5];
+          if (!s5) return ex;
+          return {
+            ...ex,
+            scores: {
+              ...ex.scores,
+              5: {
+                ...s5,
+                points: calculateStationPoints(
+                  5,
+                  s5.rawValue,
+                  ex.gender,
+                  ex.age,
+                  nextSettings.station5Mode
+                ),
               },
-            };
-          });
-          recalculatedExaminees = nextExaminees;
-        }
-        return { examinees: nextExaminees, settings: nextSettings };
-      });
-
-      void upsertSettingsToSupabase(finalSettings);
-      if (recalculatedExaminees) {
-        void upsertExamineesToSupabase(recalculatedExaminees, finalSettings);
+            },
+          };
+        });
+        recalculatedExaminees = nextExaminees;
       }
+
+      lastWriteAtRef.current = Date.now();
+      commitState({ examinees: nextExaminees, settings: nextSettings });
+
+      void (async () => {
+        await upsertSettingsToSupabase(nextSettings);
+        if (recalculatedExaminees) {
+          await upsertExamineesToSupabase(recalculatedExaminees, nextSettings, assignDbId);
+          await syncFromSupabase(true);
+        }
+      })();
     },
-    [persistState]
+    [assignDbId, commitState, syncFromSupabase]
   );
 
   const resetToEmptySession = useCallback(() => {
     const settings = stateRef.current.settings;
+    lastWriteAtRef.current = Date.now();
     persistState((prev) => ({
       ...prev,
       examinees: [],
@@ -689,6 +785,7 @@ export function useAcrptStore() {
   const loadSampleData = useCallback(() => {
     const seed = createInitialSeedState();
     const currentSettings = stateRef.current.settings;
+    lastWriteAtRef.current = Date.now();
     persistState((prev) => ({
       ...prev,
       examinees: seed.examinees,
@@ -696,9 +793,10 @@ export function useAcrptStore() {
     void (async () => {
       await upsertSettingsToSupabase(currentSettings);
       await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
-      await upsertExamineesToSupabase(seed.examinees, currentSettings);
+      await upsertExamineesToSupabase(seed.examinees, currentSettings, assignDbId);
+      await syncFromSupabase(true);
     })();
-  }, [persistState]);
+  }, [assignDbId, persistState, syncFromSupabase]);
 
   const importJsonBackup = useCallback(
     (jsonText: string): { ok: boolean; message: string } => {
@@ -707,18 +805,20 @@ export function useAcrptStore() {
         if (!parsed || !Array.isArray(parsed.examinees) || !parsed.settings) {
           return { ok: false, message: 'รูปแบบไฟล์ JSON ไม่ถูกต้อง' };
         }
+        lastWriteAtRef.current = Date.now();
         persistState(() => parsed);
         void (async () => {
           await upsertSettingsToSupabase(parsed.settings);
           await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
-          await upsertExamineesToSupabase(parsed.examinees, parsed.settings);
+          await upsertExamineesToSupabase(parsed.examinees, parsed.settings, assignDbId);
+          await syncFromSupabase(true);
         })();
         return { ok: true, message: `นำเข้าข้อมูลกำลังพล ${parsed.examinees.length} นายเรียบร้อยแล้ว` };
       } catch {
         return { ok: false, message: 'ไม่สามารถอ่านไฟล์ JSON ได้' };
       }
     },
-    [persistState]
+    [assignDbId, persistState, syncFromSupabase]
   );
 
   const exportCsvReport = useCallback(() => {

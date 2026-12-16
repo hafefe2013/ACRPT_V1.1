@@ -16,6 +16,7 @@ import {
 } from 'lucide-react';
 import { getAgeBracket, getStations, summarizeExaminee } from '../data/acrptScoring';
 import { Examinee, Gender, StationId, TestSettings } from '../types/acrpt';
+import { copyTextToClipboard } from '../utils/shareLink';
 import { ExamineeFormModal, ExamineeScorecardModal } from './ExamineeModal';
 
 interface AdminDashboardProps {
@@ -84,7 +85,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const handleCopyShareLink = async () => {
     try {
       const url = await onCreateShareLink();
-      await navigator.clipboard.writeText(url);
+      await copyTextToClipboard(url);
       setShareCopied(true);
       window.setTimeout(() => setShareCopied(false), 3000);
     } catch (err) {

@@ -106,10 +106,18 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
     [sortedExaminees, selectedId]
   );
 
-  // Sync form inputs whenever selected examinee or stationId changes
+  // Clear status banner only when switching examinee or station
   useEffect(() => {
     setSaveMessage(null);
     setInputError(null);
+  }, [selectedId, stationId]);
+
+  const currentStationRecord = selectedExaminee?.scores[stationId];
+  const currentRawValue = currentStationRecord?.rawValue;
+  const currentNote = currentStationRecord?.note ?? '';
+
+  // Sync form inputs whenever selected examinee or this station's stored score changes
+  useEffect(() => {
     if (!selectedExaminee) {
       setNumericInput('');
       setMinutesInput('');
@@ -118,24 +126,23 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
       return;
     }
 
-    const existing = selectedExaminee.scores[stationId];
-    if (existing) {
+    if (currentRawValue !== undefined) {
       if (station.inputType === 'time') {
-        const mins = Math.floor(existing.rawValue / 60);
-        const secs = Math.round(existing.rawValue % 60);
+        const mins = Math.floor(currentRawValue / 60);
+        const secs = Math.round(currentRawValue % 60);
         setMinutesInput(String(mins));
         setSecondsInput(String(secs).padStart(2, '0'));
       } else {
-        setNumericInput(String(existing.rawValue));
+        setNumericInput(String(currentRawValue));
       }
-      setNoteInput(existing.note ?? '');
+      setNoteInput(currentNote);
     } else {
       setNumericInput('');
       setMinutesInput('');
       setSecondsInput('');
       setNoteInput('');
     }
-  }, [selectedExaminee, stationId, station.inputType]);
+  }, [selectedId, stationId, station.inputType, currentRawValue, currentNote]);
 
   // Compute live rawValue and preview points
   const parsedRawValue = useMemo(() => {

@@ -12,7 +12,7 @@ import {
 } from 'lucide-react';
 import { getStations } from '../data/acrptScoring';
 import { Examinee, Station5Mode, StationId, TestSettings } from '../types/acrpt';
-import { SUPABASE_SYNC_SQL } from '../utils/shareLink';
+import { copyTextToClipboard, SUPABASE_SYNC_SQL } from '../utils/shareLink';
 
 interface AdminSettingsViewProps {
   settings: TestSettings;
@@ -270,7 +270,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             onClick={async () => {
               try {
                 const url = await onCreateShareLink();
-                await navigator.clipboard.writeText(url);
+                await copyTextToClipboard(url);
                 setFeedback({
                   type: 'ok',
                   text: 'คัดลอกลิงก์พร้อมข้อมูลกำลังพลและรหัสผ่านเรียบร้อยแล้ว ส่งให้เครื่องอื่นเปิดใช้งานได้ทันที',
@@ -289,7 +289,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             type="button"
             onClick={async () => {
               try {
-                await navigator.clipboard.writeText(SUPABASE_SYNC_SQL);
+                await copyTextToClipboard(SUPABASE_SYNC_SQL);
                 setFeedback({
                   type: 'ok',
                   text: 'คัดลอกคำสั่ง SQL แล้ว นำไปวางและกด Run ใน Supabase > SQL Editor เพื่อเปิดซิงค์ Realtime',

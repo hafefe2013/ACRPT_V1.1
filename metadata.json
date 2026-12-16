@@ -2,5 +2,7 @@
   "name": "ระบบบันทึกผลทดสอบร่างกาย ทบ. (ACRPT)",
   "description": "ระบบลงทะเบียนคิว บันทึกผลทดสอบสมรรถภาพทางกาย ทบ. ACRPT 6 สถานี พร้อมคำนวณคะแนนและรายงานสรุปสำหรับ Admin และกรรมการประจำสถานี",
   "requestFramePermissions": [],
-  "majorCapabilities": []
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
