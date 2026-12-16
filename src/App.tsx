@@ -23,6 +23,48 @@ import { StationId, UserRole } from './types/acrpt';
 type AdminTab = 'queue' | 'station' | 'report' | 'criteria' | 'settings';
 type StationTab = 'terminal' | 'criteria';
 
+const SESSION_CACHE_KEY = 'rta_acrpt_auth_session_v1';
+
+interface CachedSession {
+  user: UserRole;
+  adminTab?: AdminTab;
+  stationTab?: StationTab;
+  adminPreviewStation?: StationId;
+}
+
+function loadCachedSession(): CachedSession | null {
+  try {
+    const raw = localStorage.getItem(SESSION_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as CachedSession;
+    if (!parsed?.user) return null;
+    if (parsed.user.type === 'admin') {
+      return parsed;
+    }
+    if (
+      parsed.user.type === 'station' &&
+      [1, 2, 3, 4, 5, 6].includes(parsed.user.stationId)
+    ) {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function saveCachedSession(session: CachedSession | null) {
+  try {
+    if (!session) {
+      localStorage.removeItem(SESSION_CACHE_KEY);
+    } else {
+      localStorage.setItem(SESSION_CACHE_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
 export default function App() {
   const {
     examinees,
@@ -42,11 +84,39 @@ export default function App() {
     createShareLink,
   } = useAcrptStore();
 
-  const [currentUser, setCurrentUser] = useState<UserRole | null>(null);
-  const [adminTab, setAdminTab] = useState<AdminTab>('queue');
-  const [stationTab, setStationTab] = useState<StationTab>('terminal');
-  const [adminPreviewStation, setAdminPreviewStation] = useState<StationId>(1);
+  const initialSession = React.useMemo(() => loadCachedSession(), []);
+  const [currentUser, setCurrentUser] = useState<UserRole | null>(
+    () => initialSession?.user ?? null
+  );
+  const [adminTab, setAdminTab] = useState<AdminTab>(
+    () => initialSession?.adminTab ?? 'queue'
+  );
+  const [stationTab, setStationTab] = useState<StationTab>(
+    () => initialSession?.stationTab ?? 'terminal'
+  );
+  const [adminPreviewStation, setAdminPreviewStation] = useState<StationId>(
+    () => initialSession?.adminPreviewStation ?? 1
+  );
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  React.useEffect(() => {
+    if (!currentUser) {
+      saveCachedSession(null);
+      return;
+    }
+    saveCachedSession({
+      user: currentUser,
+      adminTab,
+      stationTab,
+      adminPreviewStation,
+    });
+  }, [currentUser, adminTab, stationTab, adminPreviewStation]);
+
+  const handleLogout = () => {
+    saveCachedSession(null);
+    setCurrentUser(null);
+    setMobileMenuOpen(false);
+  };
 const testSupabase = async () => {
 
   const { data, error } =
@@ -187,7 +257,7 @@ const testSupabase = async () => {
         <div className="p-4 border-t border-slate-800">
           <button
             type="button"
-            onClick={() => setCurrentUser(null)}
+            onClick={handleLogout}
             className="w-full px-3.5 py-2.5 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 flex items-center justify-center gap-2 transition-colors whitespace-nowrap"
           >
             <LogOut className="w-4 h-4 shrink-0" />
@@ -229,7 +299,7 @@ const testSupabase = async () => {
 </button>
             <button
               type="button"
-              onClick={() => setCurrentUser(null)}
+              onClick={handleLogout}
               className="px-3.5 py-2 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 flex items-center gap-1.5 whitespace-nowrap shrink-0"
             >
               <LogOut className="w-3.5 h-3.5" />
