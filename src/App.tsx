@@ -178,7 +178,7 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-slate-50 flex flex-col lg:flex-row">
+    <div className="min-h-screen bg-[#2e6643] text-[#2e6643] flex flex-col lg:flex-row">
       {/* Sidebar Navigation */}
       <aside
         className={`no-print fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col justify-between transform transition-transform lg:static lg:translate-x-0 ${
