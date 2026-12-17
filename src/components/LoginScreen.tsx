@@ -75,12 +75,6 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({ settings, onLogin }) =
                   ร้อยละ {settings.passingPercent}% (ขั้นต่ำ {settings.minStationScore}/สถานี)
                 </span>
               </div>
-              <div className="flex justify-between gap-4">
-                <span className="text-slate-400">รูปแบบสถานีที่ 5</span>
-                <span className="font-medium text-slate-200">
-                  {settings.station5Mode === 'plank' ? 'กระดานคว่ำ (Plank)' : 'ยกเข่าแตะศอก (Leg Tuck)'}
-                </span>
-              </div>
             </div>
           </div>
         </div>
