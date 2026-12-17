@@ -84,7 +84,7 @@ export async function copyTextToClipboard(text: string): Promise<void> {
       await navigator.clipboard.writeText(text);
       return;
     } catch {
-      // Fallback below for sandboxed iframes (e.g., Google Apps Script)
+      // Fallback below for restricted iframe contexts
     }
   }
   const textarea = document.createElement('textarea');

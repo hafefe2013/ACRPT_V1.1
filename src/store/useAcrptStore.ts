@@ -489,7 +489,7 @@ export function useAcrptStore() {
         try {
           window.history.replaceState(null, '', window.location.pathname + window.location.search);
         } catch {
-          // Ignore SecurityError inside sandboxed iframes (e.g., Google Apps Script)
+          // Ignore SecurityError inside sandboxed iframes
         }
         await upsertSettingsToSupabase(normalizedShared.settings);
         await upsertExamineesToSupabase(
