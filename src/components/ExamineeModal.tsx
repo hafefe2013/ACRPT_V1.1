@@ -28,7 +28,7 @@ interface ExamineeFormModalProps {
   savedUnits?: string[];
   savedIsocUnits?: string[];
   onSave: (payload: {
-    queueNo: number;
+    queueNo?: number;
     rank: string;
     firstName: string;
     lastName: string;
@@ -111,7 +111,7 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
       setHeightCm('');
       setWaistInches('');
     }
-  }, [isOpen, editingExaminee, nextQueueNo]);
+  }, [isOpen, editingExaminee]);
 
   if (!isOpen) return null;
 
@@ -172,7 +172,7 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
     }
 
     onSave({
-      queueNo: editingExaminee ? queueNo : nextQueueNo,
+      queueNo: editingExaminee ? queueNo : undefined,
       rank: finalRank,
       firstName: firstName.trim(),
       lastName: lastName.trim(),

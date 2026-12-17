@@ -253,6 +253,82 @@ async function syncExamineeToSupabase(
   }
 }
 
+async function getRemoteMaxQueueNo(): Promise<number> {
+  const { data, error } = await supabase
+    .from('acrpt_examinees')
+    .select('queue_no')
+    .order('queue_no', { ascending: false })
+    .limit(1);
+  if (error || !data || data.length === 0) return 0;
+  return Number(data[0].queue_no) || 0;
+}
+
+async function insertNewExamineeToSupabase(
+  ex: Examinee,
+  settings: TestSettings,
+  onAssigned: (oldId: string, newId: string, finalQueueNo: number) => void
+) {
+  const remoteMax = await getRemoteMaxQueueNo();
+  let assignedQueue = Math.max(ex.queueNo, remoteMax + 1);
+  const row = {
+    ...toSupabaseExamineeRow(ex, settings),
+    queue_no: assignedQueue,
+  };
+
+  const { data: inserted, error: insertErr } = await supabase
+    .from('acrpt_examinees')
+    .insert([row])
+    .select('id, queue_no')
+    .single();
+
+  if (insertErr || !inserted?.id) {
+    if (insertErr) {
+      console.error('Supabase insert new examinee error:', insertErr);
+    }
+    return;
+  }
+
+  const insertedId = Number(inserted.id);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    if (attempt === 0) {
+      await new Promise((r) => setTimeout(r, 120));
+    }
+    const { data: sameQueueRows, error: checkErr } = await supabase
+      .from('acrpt_examinees')
+      .select('id, queue_no')
+      .eq('queue_no', assignedQueue)
+      .order('id', { ascending: true });
+
+    if (checkErr || !sameQueueRows || sameQueueRows.length <= 1) {
+      break;
+    }
+
+    const winnerId = Number(sameQueueRows[0].id);
+    if (winnerId === insertedId) {
+      break;
+    }
+
+    const myPos = sameQueueRows.findIndex((r) => Number(r.id) === insertedId);
+    const offset = myPos > 0 ? myPos : 1;
+    const latestMax = await getRemoteMaxQueueNo();
+    const nextQueue = Math.max(latestMax + offset, assignedQueue + offset);
+
+    const { error: updateErr } = await supabase
+      .from('acrpt_examinees')
+      .update({ queue_no: nextQueue })
+      .eq('id', insertedId);
+
+    if (updateErr) {
+      console.error('Supabase resolve duplicate queue error:', updateErr);
+      break;
+    }
+    assignedQueue = nextQueue;
+  }
+
+  onAssigned(ex.id, `sb-${insertedId}`, assignedQueue);
+}
+
 async function upsertExamineesToSupabase(
   examinees: Examinee[],
   settings: TestSettings,
@@ -495,6 +571,18 @@ export function useAcrptStore() {
     return () => window.removeEventListener('storage', handleStorage);
   }, []);
 
+  const assignDbIdAndQueue = useCallback(
+    (oldId: string, newId: string, finalQueueNo: number) => {
+      persistState((curr) => ({
+        ...curr,
+        examinees: curr.examinees
+          .map((e) => (e.id === oldId ? { ...e, id: newId, queueNo: finalQueueNo } : e))
+          .sort((a, b) => a.queueNo - b.queueNo),
+      }));
+    },
+    [persistState]
+  );
+
   const addExaminee = useCallback(
     (payload: {
       queueNo?: number;
@@ -536,11 +624,14 @@ export function useAcrptStore() {
       });
 
       void (async () => {
-        await syncExamineeToSupabase(newItem, prev.settings, assignDbId);
+        await insertNewExamineeToSupabase(newItem, prev.settings, (oldId, newId, finalQueueNo) => {
+          lastWriteAtRef.current = Date.now();
+          assignDbIdAndQueue(oldId, newId, finalQueueNo);
+        });
         await syncFromSupabase(true);
       })();
     },
-    [assignDbId, commitState, syncFromSupabase]
+    [assignDbIdAndQueue, commitState, syncFromSupabase]
   );
 
   const updateExaminee = useCallback(
