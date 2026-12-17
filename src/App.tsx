@@ -9,6 +9,7 @@ import {
   Users,
   Menu,
   X,
+  Trash2,
 } from 'lucide-react';
 import { useAcrptStore } from './store/useAcrptStore';
 import { LoginScreen } from './components/LoginScreen';
@@ -17,9 +18,10 @@ import { StationTerminal } from './components/StationTerminal';
 import { SummaryReport } from './components/SummaryReport';
 import { ScoringTableView } from './components/ScoringTableView';
 import { AdminSettingsView } from './components/AdminSettingsView';
+import { TrashBinView } from './components/TrashBinView';
 import { StationId, UserRole } from './types/acrpt';
 
-type AdminTab = 'queue' | 'station' | 'report' | 'criteria' | 'settings';
+type AdminTab = 'queue' | 'station' | 'report' | 'criteria' | 'trash' | 'settings';
 type StationTab = 'terminal' | 'criteria';
 
 const SESSION_CACHE_KEY = 'rta_acrpt_auth_session_v1';
@@ -67,10 +69,15 @@ function saveCachedSession(session: CachedSession | null) {
 export default function App() {
   const {
     examinees,
+    trash,
     settings,
     addExaminee,
     updateExaminee,
     deleteExaminee,
+    restoreFromTrash,
+    restoreAllFromTrash,
+    permanentDeleteFromTrash,
+    emptyTrash,
     resequenceQueues,
     recordStationScore,
     clearStationScore,
@@ -140,7 +147,9 @@ export default function App() {
           ? 'ผู้ดูแลระบบ / รายงานสรุปผล ACRPT'
           : adminTab === 'criteria'
             ? 'ผู้ดูแลระบบ / ตารางเกณฑ์คะแนน ทบ.'
-            : 'ผู้ดูแลระบบ / ตั้งค่าระบบและรหัสผ่าน'
+            : adminTab === 'trash'
+              ? 'ผู้ดูแลระบบ / ถังขยะสำรองข้อมูล'
+              : 'ผู้ดูแลระบบ / ตั้งค่าระบบและรหัสผ่าน'
     : stationTab === 'terminal'
       ? `สถานีที่ ${currentUser.stationId} / บันทึกผลทดสอบ`
       : `สถานีที่ ${currentUser.stationId} / ตารางเกณฑ์คะแนน ทบ.`;
@@ -151,6 +160,11 @@ export default function App() {
         { id: 'station' as const, label: 'บันทึกผลรายสถานี (1–6)', icon: ClipboardList },
         { id: 'report' as const, label: 'รายงานสรุปผล ACRPT', icon: FileBarChart2 },
         { id: 'criteria' as const, label: 'ตารางเกณฑ์คะแนน ทบ.', icon: Table2 },
+        {
+          id: 'trash' as const,
+          label: trash.length > 0 ? `ถังขยะสำรอง (${trash.length})` : 'ถังขยะสำรอง',
+          icon: Trash2,
+        },
         { id: 'settings' as const, label: 'ตั้งค่าระบบและรหัสผ่าน', icon: Settings },
       ]
     : [
@@ -317,6 +331,16 @@ export default function App() {
                 <ScoringTableView
                   station5Mode={settings.station5Mode}
                   minStationScore={settings.minStationScore}
+                />
+              )}
+              {adminTab === 'trash' && (
+                <TrashBinView
+                  trash={trash}
+                  settings={settings}
+                  onRestore={restoreFromTrash}
+                  onRestoreAll={restoreAllFromTrash}
+                  onPermanentDelete={permanentDeleteFromTrash}
+                  onEmptyTrash={emptyTrash}
                 />
               )}
               {adminTab === 'settings' && (

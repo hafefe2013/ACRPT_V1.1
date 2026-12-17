@@ -49,6 +49,12 @@ export interface AcrptAppState {
   settings: TestSettings;
 }
 
+export interface TrashedExaminee {
+  trashId: string;
+  deletedAt: string;
+  examinee: Examinee;
+}
+
 export interface ExamineeSummary {
   completedStations: number;
   isComplete: boolean;

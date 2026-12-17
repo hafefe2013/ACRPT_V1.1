@@ -9,10 +9,22 @@ import {
   summarizeExaminee,
 } from '../data/acrptScoring';
 import { createInitialSeedState, DEFAULT_SETTINGS } from '../data/seedData';
-import { AcrptAppState, Examinee, Gender, StationId, StationRecord, TestSettings } from '../types/acrpt';
+import { AcrptAppState, Examinee, Gender, StationId, StationRecord, TestSettings, TrashedExaminee } from '../types/acrpt';
 import { decodeStateFromHash, encodeStateToShareUrl } from '../utils/shareLink';
 
 const STORAGE_KEY = 'rta_acrpt_system_state_v1';
+const TRASH_STORAGE_KEY = 'rta_acrpt_trash_v1';
+
+function loadTrashFromStorage(): TrashedExaminee[] {
+  try {
+    const raw = localStorage.getItem(TRASH_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as TrashedExaminee[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 interface SupabaseExamineeRow {
   id?: number;
@@ -266,10 +278,26 @@ async function getRemoteMaxQueueNo(): Promise<number> {
 async function insertNewExamineeToSupabase(
   ex: Examinee,
   settings: TestSettings,
-  onAssigned: (oldId: string, newId: string, finalQueueNo: number) => void
+  onAssigned: (oldId: string, newId: string, finalQueueNo: number) => void,
+  preferOriginalQueue = false
 ) {
-  const remoteMax = await getRemoteMaxQueueNo();
-  let assignedQueue = Math.max(ex.queueNo, remoteMax + 1);
+  let assignedQueue: number;
+  if (preferOriginalQueue && ex.queueNo > 0) {
+    const { data: existingQueue } = await supabase
+      .from('acrpt_examinees')
+      .select('id')
+      .eq('queue_no', ex.queueNo)
+      .limit(1);
+    if (!existingQueue || existingQueue.length === 0) {
+      assignedQueue = ex.queueNo;
+    } else {
+      const remoteMax = await getRemoteMaxQueueNo();
+      assignedQueue = remoteMax + 1;
+    }
+  } else {
+    const remoteMax = await getRemoteMaxQueueNo();
+    assignedQueue = Math.max(ex.queueNo, remoteMax + 1);
+  }
   const row = {
     ...toSupabaseExamineeRow(ex, settings),
     queue_no: assignedQueue,
@@ -376,8 +404,22 @@ export function useAcrptStore() {
   const stateRef = useRef<AcrptAppState>(state);
   stateRef.current = state;
 
+  const [trash, setTrash] = useState<TrashedExaminee[]>(() => loadTrashFromStorage());
+  const trashRef = useRef<TrashedExaminee[]>(trash);
+  trashRef.current = trash;
+
   const isSyncingRef = useRef(false);
   const lastWriteAtRef = useRef(0);
+
+  const commitTrash = useCallback((next: TrashedExaminee[]) => {
+    trashRef.current = next;
+    setTrash(next);
+    try {
+      localStorage.setItem(TRASH_STORAGE_KEY, JSON.stringify(next));
+    } catch (err) {
+      console.error('Failed to persist trash to localStorage', err);
+    }
+  }, []);
 
   const commitState = useCallback((next: AcrptAppState) => {
     stateRef.current = next;
@@ -565,6 +607,16 @@ export function useAcrptStore() {
         } catch {
           // Ignore malformed storage payload
         }
+      } else if (event.key === TRASH_STORAGE_KEY && event.newValue) {
+        try {
+          const updatedTrash = JSON.parse(event.newValue) as TrashedExaminee[];
+          if (Array.isArray(updatedTrash)) {
+            trashRef.current = updatedTrash;
+            setTrash(updatedTrash);
+          }
+        } catch {
+          // Ignore malformed trash payload
+        }
       }
     };
     window.addEventListener('storage', handleStorage);
@@ -704,6 +756,15 @@ export function useAcrptStore() {
       const prev = stateRef.current;
       const target = prev.examinees.find((ex) => ex.id === id);
 
+      if (target) {
+        const trashedEntry: TrashedExaminee = {
+          trashId: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          deletedAt: new Date().toISOString(),
+          examinee: target,
+        };
+        commitTrash([trashedEntry, ...trashRef.current]);
+      }
+
       lastWriteAtRef.current = Date.now();
       commitState({
         ...prev,
@@ -717,8 +778,107 @@ export function useAcrptStore() {
         })();
       }
     },
-    [commitState, syncFromSupabase]
+    [commitState, commitTrash, syncFromSupabase]
   );
+
+  const restoreFromTrash = useCallback(
+    (trashId: string) => {
+      const entry = trashRef.current.find((item) => item.trashId === trashId);
+      if (!entry) return;
+
+      commitTrash(trashRef.current.filter((item) => item.trashId !== trashId));
+
+      const prev = stateRef.current;
+      const originalQueue = entry.examinee.queueNo;
+      const queueTaken = prev.examinees.some((e) => e.queueNo === originalQueue);
+      const maxQueue = prev.examinees.reduce((m, e) => Math.max(m, e.queueNo), 0);
+      const restoredQueue = !queueTaken && originalQueue > 0 ? originalQueue : maxQueue + 1;
+
+      const restoredItem: Examinee = {
+        ...entry.examinee,
+        id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        queueNo: restoredQueue,
+      };
+
+      lastWriteAtRef.current = Date.now();
+      commitState({
+        ...prev,
+        examinees: [...prev.examinees, restoredItem].sort((a, b) => a.queueNo - b.queueNo),
+      });
+
+      void (async () => {
+        await insertNewExamineeToSupabase(
+          restoredItem,
+          prev.settings,
+          (oldId, newId, finalQueueNo) => {
+            lastWriteAtRef.current = Date.now();
+            assignDbIdAndQueue(oldId, newId, finalQueueNo);
+          },
+          true
+        );
+        await syncFromSupabase(true);
+      })();
+    },
+    [assignDbIdAndQueue, commitState, commitTrash, syncFromSupabase]
+  );
+
+  const restoreAllFromTrash = useCallback(() => {
+    const entries = [...trashRef.current];
+    if (entries.length === 0) return;
+
+    commitTrash([]);
+
+    const prev = stateRef.current;
+    let runningExaminees = [...prev.examinees];
+    const itemsToInsert: Examinee[] = [];
+
+    for (const entry of [...entries].reverse()) {
+      const origQ = entry.examinee.queueNo;
+      const taken = runningExaminees.some((e) => e.queueNo === origQ);
+      const maxQ = runningExaminees.reduce((m, e) => Math.max(m, e.queueNo), 0);
+      const nextQ = !taken && origQ > 0 ? origQ : maxQ + 1;
+      const restoredItem: Examinee = {
+        ...entry.examinee,
+        id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        queueNo: nextQ,
+      };
+      runningExaminees = [...runningExaminees, restoredItem];
+      itemsToInsert.push(restoredItem);
+    }
+
+    runningExaminees.sort((a, b) => a.queueNo - b.queueNo);
+    lastWriteAtRef.current = Date.now();
+    commitState({
+      ...prev,
+      examinees: runningExaminees,
+    });
+
+    void (async () => {
+      for (const item of itemsToInsert) {
+        await insertNewExamineeToSupabase(
+          item,
+          prev.settings,
+          (oldId, newId, finalQueueNo) => {
+            lastWriteAtRef.current = Date.now();
+            assignDbIdAndQueue(oldId, newId, finalQueueNo);
+          },
+          true
+        );
+      }
+      await syncFromSupabase(true);
+    })();
+  }, [assignDbIdAndQueue, commitState, commitTrash, syncFromSupabase]);
+
+  const permanentDeleteFromTrash = useCallback(
+    (trashId: string) => {
+      commitTrash(trashRef.current.filter((item) => item.trashId !== trashId));
+    },
+    [commitTrash]
+  );
+
+  const emptyTrash = useCallback(() => {
+    commitTrash([]);
+  }, [commitTrash]);
 
   const resequenceQueues = useCallback(() => {
     const prev = stateRef.current;
@@ -860,10 +1020,20 @@ export function useAcrptStore() {
   );
 
   const resetToEmptySession = useCallback(() => {
-    const settings = stateRef.current.settings;
+    const prev = stateRef.current;
+    if (prev.examinees.length > 0) {
+      const deletedAt = new Date().toISOString();
+      const backedUp: TrashedExaminee[] = prev.examinees.map((ex, idx) => ({
+        trashId: `tr-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
+        deletedAt,
+        examinee: ex,
+      }));
+      commitTrash([...backedUp, ...trashRef.current]);
+    }
+    const settings = prev.settings;
     lastWriteAtRef.current = Date.now();
-    persistState((prev) => ({
-      ...prev,
+    persistState((curr) => ({
+      ...curr,
       examinees: [],
     }));
     void (async () => {
@@ -871,7 +1041,7 @@ export function useAcrptStore() {
       const { error } = await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
       if (error) console.error('Supabase clear examinees error:', error);
     })();
-  }, [persistState]);
+  }, [commitTrash, persistState]);
 
   const loadSampleData = useCallback(() => {
     const seed = createInitialSeedState();
@@ -1196,10 +1366,15 @@ export function useAcrptStore() {
 
   return {
     examinees: state.examinees,
+    trash,
     settings: state.settings,
     addExaminee,
     updateExaminee,
     deleteExaminee,
+    restoreFromTrash,
+    restoreAllFromTrash,
+    permanentDeleteFromTrash,
+    emptyTrash,
     resequenceQueues,
     recordStationScore,
     clearStationScore,
