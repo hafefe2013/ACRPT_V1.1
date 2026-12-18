@@ -15,6 +15,109 @@ import { decodeStateFromHash, encodeStateToShareUrl } from '../utils/shareLink';
 
 const STORAGE_KEY = 'rta_acrpt_system_state_v1';
 const TRASH_STORAGE_KEY = 'rta_acrpt_trash_v1';
+const PENDING_QUEUE_STORAGE_KEY = 'rta_acrpt_pending_sync_v1';
+
+interface SyncResult {
+  ok: boolean;
+  networkError?: boolean;
+}
+
+type PendingSyncOp =
+  | {
+      id: string;
+      type: 'insert_examinee';
+      examineeId: string;
+      preferOriginalQueue?: boolean;
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'upsert_examinee';
+      examineeId: string;
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'record_station';
+      examineeId: string;
+      stationId: StationId;
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'delete_examinee';
+      examinee: Examinee;
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'upsert_trash';
+      items: TrashedExaminee[];
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'delete_trash';
+      trashId: string;
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'clear_trash';
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'upsert_settings';
+      createdAt: number;
+    }
+  | {
+      id: string;
+      type: 'clear_examinees';
+      createdAt: number;
+    };
+
+type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never;
+type PendingSyncOpInput = DistributiveOmit<PendingSyncOp, 'id' | 'createdAt'>;
+
+function makeOpId(): string {
+  return `op-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+}
+
+function loadPendingQueueFromStorage(): PendingSyncOp[] {
+  try {
+    const raw = localStorage.getItem(PENDING_QUEUE_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as PendingSyncOp[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function isNetworkOrConnectionError(
+  error: { code?: string; message?: string } | null | undefined
+): boolean {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return true;
+  if (!error) return false;
+  if (
+    error.code === 'PGRST205' ||
+    error.code === '42P01' ||
+    error.code === 'PGRST204' ||
+    error.code === '42703'
+  ) {
+    return false;
+  }
+  const msg = error.message ?? '';
+  if (
+    /failed to fetch|networkerror|load failed|network request failed|err_internet|err_name_not_resolved|timeout|aborted|fetch/i.test(
+      msg
+    )
+  ) {
+    return true;
+  }
+  return !error.code;
+}
 
 function loadTrashFromStorage(): TrashedExaminee[] {
   try {
@@ -228,101 +331,199 @@ async function syncExamineeToSupabase(
   ex: Examinee,
   settings: TestSettings,
   onAssignedId?: (oldId: string, newId: string) => void
-) {
-  const row = toSupabaseExamineeRow(ex, settings);
+): Promise<SyncResult> {
+  try {
+    const row = toSupabaseExamineeRow(ex, settings);
 
-  if (ex.id.startsWith('sb-')) {
-    const numericId = Number(ex.id.slice(3));
-    const { error } = await supabase
-      .from('acrpt_examinees')
-      .update(row)
-      .eq('id', numericId);
-    if (isMissingIsocColumnError(error)) {
-      const { error: fallbackErr } = await supabase
+    if (ex.id.startsWith('sb-')) {
+      const numericId = Number(ex.id.slice(3));
+      const { error } = await supabase
         .from('acrpt_examinees')
-        .update(withoutIsocUnit(row))
+        .update(row)
         .eq('id', numericId);
-      if (fallbackErr) {
-        console.error('Supabase update examinee error:', fallbackErr);
+      if (isMissingIsocColumnError(error)) {
+        const { error: fallbackErr } = await supabase
+          .from('acrpt_examinees')
+          .update(withoutIsocUnit(row))
+          .eq('id', numericId);
+        if (fallbackErr) {
+          if (isNetworkOrConnectionError(fallbackErr)) return { ok: false, networkError: true };
+          console.error('Supabase update examinee error:', fallbackErr);
+          return { ok: false };
+        }
+        return { ok: true };
+      } else if (error) {
+        if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+        console.error('Supabase update examinee error:', error);
+        return { ok: false };
       }
-    } else if (error) {
-      console.error('Supabase update examinee error:', error);
+      return { ok: true };
     }
-    return;
-  }
 
-  // Try matching existing row by queue_no + name first
-  const { data: existing, error: findErr } = await supabase
-    .from('acrpt_examinees')
-    .select('id')
-    .eq('queue_no', ex.queueNo)
-    .eq('first_name', ex.firstName)
-    .eq('last_name', ex.lastName)
-    .limit(1);
+    // Try matching existing row by queue_no + name first
+    const { data: existing, error: findErr } = await supabase
+      .from('acrpt_examinees')
+      .select('id')
+      .eq('queue_no', ex.queueNo)
+      .eq('first_name', ex.firstName)
+      .eq('last_name', ex.lastName)
+      .limit(1);
 
-  if (!findErr && existing && existing.length > 0) {
-    const dbId = existing[0].id as number;
-    const { error } = await supabase.from('acrpt_examinees').update(row).eq('id', dbId);
-    if (isMissingIsocColumnError(error)) {
-      const { error: fallbackErr } = await supabase
-        .from('acrpt_examinees')
-        .update(withoutIsocUnit(row))
-        .eq('id', dbId);
-      if (fallbackErr) {
-        console.error('Supabase update matched examinee error:', fallbackErr);
+    if (findErr && isNetworkOrConnectionError(findErr)) {
+      return { ok: false, networkError: true };
+    }
+
+    if (!findErr && existing && existing.length > 0) {
+      const dbId = existing[0].id as number;
+      const { error } = await supabase.from('acrpt_examinees').update(row).eq('id', dbId);
+      if (isMissingIsocColumnError(error)) {
+        const { error: fallbackErr } = await supabase
+          .from('acrpt_examinees')
+          .update(withoutIsocUnit(row))
+          .eq('id', dbId);
+        if (fallbackErr) {
+          if (isNetworkOrConnectionError(fallbackErr)) return { ok: false, networkError: true };
+          console.error('Supabase update matched examinee error:', fallbackErr);
+          return { ok: false };
+        } else if (onAssignedId) {
+          onAssignedId(ex.id, `sb-${dbId}`);
+        }
+        return { ok: true };
+      } else if (error) {
+        if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+        console.error('Supabase update matched examinee error:', error);
+        return { ok: false };
       } else if (onAssignedId) {
         onAssignedId(ex.id, `sb-${dbId}`);
       }
-    } else if (error) {
-      console.error('Supabase update matched examinee error:', error);
-    } else if (onAssignedId) {
-      onAssignedId(ex.id, `sb-${dbId}`);
+      return { ok: true };
     }
-    return;
-  }
 
-  // Try insert with returning id; fall back to plain insert if SELECT policy is restricted
-  let { data: inserted, error: insertWithSelectErr } = await supabase
-    .from('acrpt_examinees')
-    .insert([row])
-    .select('id')
-    .single();
-
-  if (isMissingIsocColumnError(insertWithSelectErr)) {
-    const res = await supabase
+    // Try insert with returning id; fall back to plain insert if SELECT policy is restricted
+    let { data: inserted, error: insertWithSelectErr } = await supabase
       .from('acrpt_examinees')
-      .insert([withoutIsocUnit(row)])
+      .insert([row])
       .select('id')
       .single();
-    inserted = res.data;
-    insertWithSelectErr = res.error;
-  }
 
-  if (!insertWithSelectErr && inserted?.id) {
-    if (onAssignedId) {
-      onAssignedId(ex.id, `sb-${inserted.id}`);
+    if (isMissingIsocColumnError(insertWithSelectErr)) {
+      const res = await supabase
+        .from('acrpt_examinees')
+        .insert([withoutIsocUnit(row)])
+        .select('id')
+        .single();
+      inserted = res.data;
+      insertWithSelectErr = res.error;
     }
-    return;
-  }
 
-  if (insertWithSelectErr) {
-    const { error: plainInsertErr } = await supabase
-      .from('acrpt_examinees')
-      .insert([withoutIsocUnit(row)]);
-    if (plainInsertErr) {
-      console.error('Supabase insert examinee error:', plainInsertErr);
+    if (!insertWithSelectErr && inserted?.id) {
+      if (onAssignedId) {
+        onAssignedId(ex.id, `sb-${inserted.id}`);
+      }
+      return { ok: true };
     }
+
+    if (insertWithSelectErr) {
+      if (isNetworkOrConnectionError(insertWithSelectErr)) {
+        return { ok: false, networkError: true };
+      }
+      const { error: plainInsertErr } = await supabase
+        .from('acrpt_examinees')
+        .insert([withoutIsocUnit(row)]);
+      if (plainInsertErr) {
+        if (isNetworkOrConnectionError(plainInsertErr)) return { ok: false, networkError: true };
+        console.error('Supabase insert examinee error:', plainInsertErr);
+        return { ok: false };
+      }
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
 }
 
-async function getRemoteMaxQueueNo(): Promise<number> {
-  const { data, error } = await supabase
-    .from('acrpt_examinees')
-    .select('queue_no')
-    .order('queue_no', { ascending: false })
-    .limit(1);
-  if (error || !data || data.length === 0) return 0;
-  return Number(data[0].queue_no) || 0;
+async function syncSingleStationToSupabase(
+  ex: Examinee,
+  stationId: StationId,
+  settings: TestSettings,
+  onAssignedId?: (oldId: string, newId: string) => void
+): Promise<SyncResult> {
+  if (!ex.id.startsWith('sb-')) {
+    return syncExamineeToSupabase(ex, settings, onAssignedId);
+  }
+  try {
+    const numericId = Number(ex.id.slice(3));
+    const { data: remoteRow, error: fetchErr } = await supabase
+      .from('acrpt_examinees')
+      .select('*')
+      .eq('id', numericId)
+      .maybeSingle();
+
+    if (fetchErr) {
+      if (isNetworkOrConnectionError(fetchErr)) return { ok: false, networkError: true };
+      return syncExamineeToSupabase(ex, settings, onAssignedId);
+    }
+
+    if (!remoteRow) {
+      return { ok: true };
+    }
+
+    const merged = fromSupabaseExamineeRow(remoteRow as SupabaseExamineeRow, settings, ex);
+    const nextScores = { ...merged.scores };
+    if (ex.scores[stationId] !== undefined) {
+      nextScores[stationId] = ex.scores[stationId];
+    } else {
+      delete nextScores[stationId];
+    }
+    const mergedExaminee: Examinee = {
+      ...merged,
+      scores: nextScores,
+    };
+    const mergedSummary = summarizeExaminee(mergedExaminee, settings);
+    const stationKey = `station${stationId}` as
+      | 'station1'
+      | 'station2'
+      | 'station3'
+      | 'station4'
+      | 'station5'
+      | 'station6';
+
+    const { error: updateErr } = await supabase
+      .from('acrpt_examinees')
+      .update({
+        [stationKey]: ex.scores[stationId]?.points ?? null,
+        total_score: mergedSummary.totalPoints,
+        result: mergedSummary.statusLabel,
+      })
+      .eq('id', numericId);
+
+    if (updateErr) {
+      if (isNetworkOrConnectionError(updateErr)) return { ok: false, networkError: true };
+      console.error('Supabase single station update error:', updateErr);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
+  }
+}
+
+async function getRemoteMaxQueueNo(): Promise<{ value: number; networkError?: boolean }> {
+  try {
+    const { data, error } = await supabase
+      .from('acrpt_examinees')
+      .select('queue_no')
+      .order('queue_no', { ascending: false })
+      .limit(1);
+    if (error) {
+      if (isNetworkOrConnectionError(error)) return { value: 0, networkError: true };
+      return { value: 0 };
+    }
+    if (!data || data.length === 0) return { value: 0 };
+    return { value: Number(data[0].queue_no) || 0 };
+  } catch {
+    return { value: 0, networkError: true };
+  }
 }
 
 async function insertNewExamineeToSupabase(
@@ -330,132 +531,175 @@ async function insertNewExamineeToSupabase(
   settings: TestSettings,
   onAssigned: (oldId: string, newId: string, finalQueueNo: number) => void,
   preferOriginalQueue = false
-) {
-  let assignedQueue: number;
-  if (preferOriginalQueue && ex.queueNo > 0) {
-    const { data: existingQueue } = await supabase
-      .from('acrpt_examinees')
-      .select('id')
-      .eq('queue_no', ex.queueNo)
-      .limit(1);
-    if (!existingQueue || existingQueue.length === 0) {
-      assignedQueue = ex.queueNo;
+): Promise<SyncResult> {
+  try {
+    let assignedQueue: number;
+    if (preferOriginalQueue && ex.queueNo > 0) {
+      const { data: existingQueue, error: checkQErr } = await supabase
+        .from('acrpt_examinees')
+        .select('id')
+        .eq('queue_no', ex.queueNo)
+        .limit(1);
+      if (checkQErr && isNetworkOrConnectionError(checkQErr)) {
+        return { ok: false, networkError: true };
+      }
+      if (!existingQueue || existingQueue.length === 0) {
+        assignedQueue = ex.queueNo;
+      } else {
+        const maxRes = await getRemoteMaxQueueNo();
+        if (maxRes.networkError) return { ok: false, networkError: true };
+        assignedQueue = maxRes.value + 1;
+      }
     } else {
-      const remoteMax = await getRemoteMaxQueueNo();
-      assignedQueue = remoteMax + 1;
+      const maxRes = await getRemoteMaxQueueNo();
+      if (maxRes.networkError) return { ok: false, networkError: true };
+      assignedQueue = Math.max(ex.queueNo, maxRes.value + 1);
     }
-  } else {
-    const remoteMax = await getRemoteMaxQueueNo();
-    assignedQueue = Math.max(ex.queueNo, remoteMax + 1);
-  }
-  const row = {
-    ...toSupabaseExamineeRow(ex, settings),
-    queue_no: assignedQueue,
-  };
+    const row = {
+      ...toSupabaseExamineeRow(ex, settings),
+      queue_no: assignedQueue,
+    };
 
-  let { data: inserted, error: insertErr } = await supabase
-    .from('acrpt_examinees')
-    .insert([row])
-    .select('id, queue_no')
-    .single();
-
-  if (isMissingIsocColumnError(insertErr)) {
-    const res = await supabase
+    let { data: inserted, error: insertErr } = await supabase
       .from('acrpt_examinees')
-      .insert([withoutIsocUnit(row)])
+      .insert([row])
       .select('id, queue_no')
       .single();
-    inserted = res.data;
-    insertErr = res.error;
+
+    if (isMissingIsocColumnError(insertErr)) {
+      const res = await supabase
+        .from('acrpt_examinees')
+        .insert([withoutIsocUnit(row)])
+        .select('id, queue_no')
+        .single();
+      inserted = res.data;
+      insertErr = res.error;
+    }
+
+    if (insertErr || !inserted?.id) {
+      if (insertErr && isNetworkOrConnectionError(insertErr)) {
+        return { ok: false, networkError: true };
+      }
+      if (insertErr) {
+        console.error('Supabase insert new examinee error:', insertErr);
+      }
+      return { ok: false };
+    }
+
+    const insertedId = Number(inserted.id);
+
+    for (let attempt = 0; attempt < 5; attempt++) {
+      if (attempt === 0) {
+        await new Promise((r) => setTimeout(r, 120));
+      }
+      const { data: sameQueueRows, error: checkErr } = await supabase
+        .from('acrpt_examinees')
+        .select('id, queue_no')
+        .eq('queue_no', assignedQueue)
+        .order('id', { ascending: true });
+
+      if (checkErr || !sameQueueRows || sameQueueRows.length <= 1) {
+        break;
+      }
+
+      const winnerId = Number(sameQueueRows[0].id);
+      if (winnerId === insertedId) {
+        break;
+      }
+
+      const myPos = sameQueueRows.findIndex((r) => Number(r.id) === insertedId);
+      const offset = myPos > 0 ? myPos : 1;
+      const latestMaxRes = await getRemoteMaxQueueNo();
+      if (latestMaxRes.networkError) break;
+      const nextQueue = Math.max(latestMaxRes.value + offset, assignedQueue + offset);
+
+      const { error: updateErr } = await supabase
+        .from('acrpt_examinees')
+        .update({ queue_no: nextQueue })
+        .eq('id', insertedId);
+
+      if (updateErr) {
+        console.error('Supabase resolve duplicate queue error:', updateErr);
+        break;
+      }
+      assignedQueue = nextQueue;
+    }
+
+    onAssigned(ex.id, `sb-${insertedId}`, assignedQueue);
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
-
-  if (insertErr || !inserted?.id) {
-    if (insertErr) {
-      console.error('Supabase insert new examinee error:', insertErr);
-    }
-    return;
-  }
-
-  const insertedId = Number(inserted.id);
-
-  for (let attempt = 0; attempt < 5; attempt++) {
-    if (attempt === 0) {
-      await new Promise((r) => setTimeout(r, 120));
-    }
-    const { data: sameQueueRows, error: checkErr } = await supabase
-      .from('acrpt_examinees')
-      .select('id, queue_no')
-      .eq('queue_no', assignedQueue)
-      .order('id', { ascending: true });
-
-    if (checkErr || !sameQueueRows || sameQueueRows.length <= 1) {
-      break;
-    }
-
-    const winnerId = Number(sameQueueRows[0].id);
-    if (winnerId === insertedId) {
-      break;
-    }
-
-    const myPos = sameQueueRows.findIndex((r) => Number(r.id) === insertedId);
-    const offset = myPos > 0 ? myPos : 1;
-    const latestMax = await getRemoteMaxQueueNo();
-    const nextQueue = Math.max(latestMax + offset, assignedQueue + offset);
-
-    const { error: updateErr } = await supabase
-      .from('acrpt_examinees')
-      .update({ queue_no: nextQueue })
-      .eq('id', insertedId);
-
-    if (updateErr) {
-      console.error('Supabase resolve duplicate queue error:', updateErr);
-      break;
-    }
-    assignedQueue = nextQueue;
-  }
-
-  onAssigned(ex.id, `sb-${insertedId}`, assignedQueue);
 }
 
 async function upsertExamineesToSupabase(
   examinees: Examinee[],
   settings: TestSettings,
   onAssignedId?: (oldId: string, newId: string) => void
-) {
+): Promise<SyncResult> {
   for (const ex of examinees) {
-    await syncExamineeToSupabase(ex, settings, onAssignedId);
+    const res = await syncExamineeToSupabase(ex, settings, onAssignedId);
+    if (res.networkError) return res;
+  }
+  return { ok: true };
+}
+
+async function deleteExamineeFromSupabase(ex: Examinee): Promise<SyncResult> {
+  try {
+    const query = ex.id.startsWith('sb-')
+      ? supabase.from('acrpt_examinees').delete().eq('id', Number(ex.id.slice(3)))
+      : supabase
+          .from('acrpt_examinees')
+          .delete()
+          .eq('queue_no', ex.queueNo)
+          .eq('first_name', ex.firstName)
+          .eq('last_name', ex.lastName);
+    const { error } = await query;
+    if (error) {
+      if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+      console.error('Supabase delete examinee error:', error);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
 }
 
-async function deleteExamineeFromSupabase(ex: Examinee) {
-  const query = ex.id.startsWith('sb-')
-    ? supabase.from('acrpt_examinees').delete().eq('id', Number(ex.id.slice(3)))
-    : supabase
-        .from('acrpt_examinees')
-        .delete()
-        .eq('queue_no', ex.queueNo)
-        .eq('first_name', ex.firstName)
-        .eq('last_name', ex.lastName);
-  const { error } = await query;
-  if (error) {
-    console.error('Supabase delete examinee error:', error);
+async function clearExamineesInSupabase(): Promise<SyncResult> {
+  try {
+    const { error } = await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
+    if (error) {
+      if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+      console.error('Supabase clear examinees error:', error);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
 }
 
-async function upsertSettingsToSupabase(settings: TestSettings) {
-  const { error } = await supabase
-    .from('acrpt_settings')
-    .upsert(
-      {
-        id: 'default',
-        settings,
-        updated_at: new Date().toISOString(),
-      },
-      { onConflict: 'id' }
-    );
-  // Ignore 404/42P01 if acrpt_settings table hasn't been created yet
-  if (error && error.code !== 'PGRST205' && error.code !== '42P01') {
-    console.error('Supabase upsert settings error:', error);
+async function upsertSettingsToSupabase(settings: TestSettings): Promise<SyncResult> {
+  try {
+    const { error } = await supabase
+      .from('acrpt_settings')
+      .upsert(
+        {
+          id: 'default',
+          settings,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: 'id' }
+      );
+    if (error && error.code !== 'PGRST205' && error.code !== '42P01') {
+      if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+      console.error('Supabase upsert settings error:', error);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
 }
 
@@ -469,38 +713,59 @@ function isMissingTableError(error: { code?: string } | null): boolean {
   return error?.code === 'PGRST205' || error?.code === '42P01';
 }
 
-async function upsertTrashItemsToSupabase(items: TrashedExaminee[]) {
-  if (items.length === 0) return;
-  const rows = items.map((item) => ({
-    trash_id: item.trashId,
-    deleted_at: item.deletedAt,
-    examinee: item.examinee,
-  }));
-  const { error } = await supabase
-    .from('acrpt_trash')
-    .upsert(rows, { onConflict: 'trash_id' });
-  if (error && !isMissingTableError(error)) {
-    console.error('Supabase upsert trash error:', error);
+async function upsertTrashItemsToSupabase(items: TrashedExaminee[]): Promise<SyncResult> {
+  if (items.length === 0) return { ok: true };
+  try {
+    const rows = items.map((item) => ({
+      trash_id: item.trashId,
+      deleted_at: item.deletedAt,
+      examinee: item.examinee,
+    }));
+    const { error } = await supabase
+      .from('acrpt_trash')
+      .upsert(rows, { onConflict: 'trash_id' });
+    if (error && !isMissingTableError(error)) {
+      if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+      console.error('Supabase upsert trash error:', error);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
 }
 
-async function deleteTrashItemFromSupabase(trashId: string) {
-  const { error } = await supabase
-    .from('acrpt_trash')
-    .delete()
-    .eq('trash_id', trashId);
-  if (error && !isMissingTableError(error)) {
-    console.error('Supabase delete trash item error:', error);
+async function deleteTrashItemFromSupabase(trashId: string): Promise<SyncResult> {
+  try {
+    const { error } = await supabase
+      .from('acrpt_trash')
+      .delete()
+      .eq('trash_id', trashId);
+    if (error && !isMissingTableError(error)) {
+      if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+      console.error('Supabase delete trash item error:', error);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
 }
 
-async function clearTrashInSupabase() {
-  const { error } = await supabase
-    .from('acrpt_trash')
-    .delete()
-    .neq('trash_id', '__never__');
-  if (error && !isMissingTableError(error)) {
-    console.error('Supabase clear trash error:', error);
+async function clearTrashInSupabase(): Promise<SyncResult> {
+  try {
+    const { error } = await supabase
+      .from('acrpt_trash')
+      .delete()
+      .neq('trash_id', '__never__');
+    if (error && !isMissingTableError(error)) {
+      if (isNetworkOrConnectionError(error)) return { ok: false, networkError: true };
+      console.error('Supabase clear trash error:', error);
+      return { ok: false };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, networkError: true };
   }
 }
 
@@ -513,9 +778,71 @@ export function useAcrptStore() {
   const trashRef = useRef<TrashedExaminee[]>(trash);
   trashRef.current = trash;
 
+  const [pendingQueue, setPendingQueue] = useState<PendingSyncOp[]>(() =>
+    loadPendingQueueFromStorage()
+  );
+  const pendingQueueRef = useRef<PendingSyncOp[]>(pendingQueue);
+  pendingQueueRef.current = pendingQueue;
+
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [supabaseOnline, setSupabaseOnline] = useState<boolean>(true);
+  const [isFlushingQueue, setIsFlushingQueue] = useState<boolean>(false);
+  const [reconnectedNotice, setReconnectedNotice] = useState<{ syncedCount: number } | null>(null);
+
+  const isOffline = !browserOnline || !supabaseOnline;
+  const wasOfflineRef = useRef(isOffline);
+
   const isSyncingRef = useRef(false);
+  const isFlushingRef = useRef(false);
   const lastWriteAtRef = useRef(0);
   const lastTrashWriteAtRef = useRef(0);
+
+  const commitPendingQueue = useCallback((next: PendingSyncOp[]) => {
+    pendingQueueRef.current = next;
+    setPendingQueue(next);
+    try {
+      localStorage.setItem(PENDING_QUEUE_STORAGE_KEY, JSON.stringify(next));
+    } catch (err) {
+      console.error('Failed to persist pending sync queue', err);
+    }
+  }, []);
+
+  const enqueuePendingOp = useCallback(
+    (opInput: PendingSyncOpInput) => {
+      const current = pendingQueueRef.current;
+      // Deduplicate redundant pending operations for the same target
+      if (opInput.type === 'upsert_settings') {
+        if (current.some((o) => o.type === 'upsert_settings')) return;
+      } else if (opInput.type === 'record_station') {
+        const alreadyPending = current.some(
+          (o) =>
+            (o.type === 'insert_examinee' && o.examineeId === opInput.examineeId) ||
+            (o.type === 'record_station' &&
+              o.examineeId === opInput.examineeId &&
+              o.stationId === opInput.stationId)
+        );
+        if (alreadyPending) return;
+      } else if (opInput.type === 'upsert_examinee') {
+        const alreadyPending = current.some(
+          (o) =>
+            (o.type === 'insert_examinee' && o.examineeId === opInput.examineeId) ||
+            (o.type === 'upsert_examinee' && o.examineeId === opInput.examineeId)
+        );
+        if (alreadyPending) return;
+      }
+
+      const newOp = {
+        ...opInput,
+        id: makeOpId(),
+        createdAt: Date.now(),
+      } as PendingSyncOp;
+
+      commitPendingQueue([...current, newOp]);
+    },
+    [commitPendingQueue]
+  );
 
   const commitTrash = useCallback((next: TrashedExaminee[]) => {
     trashRef.current = next;
@@ -557,11 +884,137 @@ export function useAcrptStore() {
     [persistState]
   );
 
+  const assignDbIdAndQueue = useCallback(
+    (oldId: string, newId: string, finalQueueNo: number) => {
+      persistState((curr) => ({
+        ...curr,
+        examinees: curr.examinees
+          .map((e) => (e.id === oldId ? { ...e, id: newId, queueNo: finalQueueNo } : e))
+          .sort((a, b) => a.queueNo - b.queueNo),
+      }));
+    },
+    [persistState]
+  );
+
+  const flushOfflineQueue = useCallback(async (): Promise<boolean> => {
+    if (isFlushingRef.current) return false;
+    if (pendingQueueRef.current.length === 0) return true;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setBrowserOnline(false);
+      return false;
+    }
+
+    isFlushingRef.current = true;
+    setIsFlushingQueue(true);
+    const idMap = new Map<string, string>();
+    let processedCount = 0;
+
+    try {
+      while (pendingQueueRef.current.length > 0) {
+        const op = pendingQueueRef.current[0];
+        let res: SyncResult = { ok: true };
+
+        if (op.type === 'insert_examinee') {
+          const targetId = idMap.get(op.examineeId) ?? op.examineeId;
+          const ex = stateRef.current.examinees.find((e) => e.id === targetId);
+          if (ex && !ex.id.startsWith('sb-')) {
+            res = await insertNewExamineeToSupabase(
+              ex,
+              stateRef.current.settings,
+              (oldId, newId, finalQueueNo) => {
+                idMap.set(oldId, newId);
+                lastWriteAtRef.current = Date.now();
+                assignDbIdAndQueue(oldId, newId, finalQueueNo);
+              },
+              op.preferOriginalQueue
+            );
+          }
+        } else if (op.type === 'upsert_examinee') {
+          const targetId = idMap.get(op.examineeId) ?? op.examineeId;
+          const ex = stateRef.current.examinees.find((e) => e.id === targetId);
+          if (ex) {
+            res = await syncExamineeToSupabase(ex, stateRef.current.settings, (oldId, newId) => {
+              idMap.set(oldId, newId);
+              assignDbId(oldId, newId);
+            });
+          }
+        } else if (op.type === 'record_station') {
+          const targetId = idMap.get(op.examineeId) ?? op.examineeId;
+          const ex = stateRef.current.examinees.find((e) => e.id === targetId);
+          if (ex) {
+            res = await syncSingleStationToSupabase(
+              ex,
+              op.stationId,
+              stateRef.current.settings,
+              (oldId, newId) => {
+                idMap.set(oldId, newId);
+                assignDbId(oldId, newId);
+              }
+            );
+          }
+        } else if (op.type === 'delete_examinee') {
+          const mappedId = idMap.get(op.examinee.id) ?? op.examinee.id;
+          res = await deleteExamineeFromSupabase({ ...op.examinee, id: mappedId });
+        } else if (op.type === 'upsert_trash') {
+          res = await upsertTrashItemsToSupabase(op.items);
+        } else if (op.type === 'delete_trash') {
+          res = await deleteTrashItemFromSupabase(op.trashId);
+        } else if (op.type === 'clear_trash') {
+          res = await clearTrashInSupabase();
+        } else if (op.type === 'upsert_settings') {
+          res = await upsertSettingsToSupabase(stateRef.current.settings);
+        } else if (op.type === 'clear_examinees') {
+          res = await clearExamineesInSupabase();
+        }
+
+        if (res.networkError) {
+          setSupabaseOnline(false);
+          return false;
+        }
+
+        processedCount += 1;
+        commitPendingQueue(pendingQueueRef.current.slice(1));
+      }
+
+      setSupabaseOnline(true);
+      if (processedCount > 0) {
+        setReconnectedNotice({ syncedCount: processedCount });
+      }
+      return true;
+    } finally {
+      isFlushingRef.current = false;
+      setIsFlushingQueue(false);
+    }
+  }, [assignDbId, assignDbIdAndQueue, commitPendingQueue]);
+
+  useEffect(() => {
+    if (!isOffline && wasOfflineRef.current) {
+      if (pendingQueueRef.current.length === 0 && !isFlushingQueue) {
+        setReconnectedNotice((prev) => prev ?? { syncedCount: 0 });
+      }
+    }
+    wasOfflineRef.current = isOffline;
+  }, [isOffline, isFlushingQueue]);
+
+  useEffect(() => {
+    if (!reconnectedNotice) return;
+    const timer = window.setTimeout(() => {
+      setReconnectedNotice(null);
+    }, 5000);
+    return () => window.clearTimeout(timer);
+  }, [reconnectedNotice]);
+
   const syncFromSupabase = useCallback(
     async (force = false) => {
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setBrowserOnline(false);
+        return;
+      }
+
       if (isSyncingRef.current) return;
       if (
         !force &&
+        pendingQueueRef.current.length === 0 &&
         (Date.now() - lastWriteAtRef.current < 1500 ||
           Date.now() - lastTrashWriteAtRef.current < 1500)
       ) {
@@ -570,6 +1023,11 @@ export function useAcrptStore() {
 
       isSyncingRef.current = true;
       try {
+        if (pendingQueueRef.current.length > 0) {
+          const flushed = await flushOfflineQueue();
+          if (!flushed) return;
+        }
+
         const [examRes, settingsRes, trashRes] = await Promise.all([
           supabase
             .from('acrpt_examinees')
@@ -585,6 +1043,22 @@ export function useAcrptStore() {
             .select('trash_id, deleted_at, examinee')
             .order('deleted_at', { ascending: false }),
         ]);
+
+        if (
+          isNetworkOrConnectionError(examRes.error) ||
+          isNetworkOrConnectionError(settingsRes.error) ||
+          isNetworkOrConnectionError(trashRes.error)
+        ) {
+          setSupabaseOnline(false);
+          return;
+        }
+
+        setSupabaseOnline(true);
+
+        // Never overwrite local unsynced items if new writes were queued during this fetch
+        if (pendingQueueRef.current.length > 0) {
+          return;
+        }
 
         const skipStateCommit = !force && Date.now() - lastWriteAtRef.current < 1500;
         const skipTrashCommit = !force && Date.now() - lastTrashWriteAtRef.current < 1500;
@@ -657,12 +1131,16 @@ export function useAcrptStore() {
           }
         }
       } catch (err) {
-        console.error('Failed to sync from Supabase:', err);
+        if (isNetworkOrConnectionError(err as { message?: string })) {
+          setSupabaseOnline(false);
+        } else {
+          console.error('Failed to sync from Supabase:', err);
+        }
       } finally {
         isSyncingRef.current = false;
       }
     },
-    [commitState, commitTrash]
+    [commitState, commitTrash, flushOfflineQueue]
   );
 
   useEffect(() => {
@@ -689,12 +1167,22 @@ export function useAcrptStore() {
         } catch {
           // Ignore SecurityError inside sandboxed iframes
         }
-        await upsertSettingsToSupabase(normalizedShared.settings);
-        await upsertExamineesToSupabase(
+        const sRes = await upsertSettingsToSupabase(normalizedShared.settings);
+        if (sRes.networkError) {
+          setSupabaseOnline(false);
+          enqueuePendingOp({ type: 'upsert_settings' });
+        }
+        const eRes = await upsertExamineesToSupabase(
           normalizedShared.examinees,
           normalizedShared.settings,
           assignDbId
         );
+        if (eRes.networkError) {
+          setSupabaseOnline(false);
+          normalizedShared.examinees.forEach((ex) => {
+            enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+          });
+        }
         return;
       }
       await syncFromSupabase(true);
@@ -738,25 +1226,35 @@ export function useAcrptStore() {
       }
     }, 3000);
 
-    const handleFocusOrOnline = () => {
+    const handleFocusOrVisibility = () => {
       if (document.visibilityState !== 'hidden') {
         void syncFromSupabase(true);
       }
     };
-    window.addEventListener('focus', handleFocusOrOnline);
-    window.addEventListener('online', handleFocusOrOnline);
-    document.addEventListener('visibilitychange', handleFocusOrOnline);
+    const handleOnline = () => {
+      setBrowserOnline(true);
+      void syncFromSupabase(true);
+    };
+    const handleOffline = () => {
+      setBrowserOnline(false);
+    };
+
+    window.addEventListener('focus', handleFocusOrVisibility);
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    document.addEventListener('visibilitychange', handleFocusOrVisibility);
 
     return () => {
       active = false;
       window.clearInterval(pollId);
       window.removeEventListener('hashchange', handleHashChange);
-      window.removeEventListener('focus', handleFocusOrOnline);
-      window.removeEventListener('online', handleFocusOrOnline);
-      document.removeEventListener('visibilitychange', handleFocusOrOnline);
+      window.removeEventListener('focus', handleFocusOrVisibility);
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      document.removeEventListener('visibilitychange', handleFocusOrVisibility);
       void supabase.removeChannel(channel);
     };
-  }, [assignDbId, commitState, syncFromSupabase]);
+  }, [assignDbId, commitState, enqueuePendingOp, syncFromSupabase]);
 
   useEffect(() => {
     const handleStorage = (event: StorageEvent) => {
@@ -780,23 +1278,21 @@ export function useAcrptStore() {
         } catch {
           // Ignore malformed trash payload
         }
+      } else if (event.key === PENDING_QUEUE_STORAGE_KEY && event.newValue) {
+        try {
+          const updatedQueue = JSON.parse(event.newValue) as PendingSyncOp[];
+          if (Array.isArray(updatedQueue)) {
+            pendingQueueRef.current = updatedQueue;
+            setPendingQueue(updatedQueue);
+          }
+        } catch {
+          // Ignore malformed queue payload
+        }
       }
     };
     window.addEventListener('storage', handleStorage);
     return () => window.removeEventListener('storage', handleStorage);
   }, []);
-
-  const assignDbIdAndQueue = useCallback(
-    (oldId: string, newId: string, finalQueueNo: number) => {
-      persistState((curr) => ({
-        ...curr,
-        examinees: curr.examinees
-          .map((e) => (e.id === oldId ? { ...e, id: newId, queueNo: finalQueueNo } : e))
-          .sort((a, b) => a.queueNo - b.queueNo),
-      }));
-    },
-    [persistState]
-  );
 
   const addExaminee = useCallback(
     (payload: {
@@ -839,14 +1335,29 @@ export function useAcrptStore() {
       });
 
       void (async () => {
-        await insertNewExamineeToSupabase(newItem, prev.settings, (oldId, newId, finalQueueNo) => {
-          lastWriteAtRef.current = Date.now();
-          assignDbIdAndQueue(oldId, newId, finalQueueNo);
-        });
-        await syncFromSupabase(true);
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setBrowserOnline(false);
+          enqueuePendingOp({ type: 'insert_examinee', examineeId: newItem.id });
+          return;
+        }
+        const res = await insertNewExamineeToSupabase(
+          newItem,
+          prev.settings,
+          (oldId, newId, finalQueueNo) => {
+            lastWriteAtRef.current = Date.now();
+            assignDbIdAndQueue(oldId, newId, finalQueueNo);
+          }
+        );
+        if (res.networkError) {
+          setSupabaseOnline(false);
+          enqueuePendingOp({ type: 'insert_examinee', examineeId: newItem.id });
+        } else {
+          setSupabaseOnline(true);
+          await syncFromSupabase(true);
+        }
       })();
     },
-    [assignDbIdAndQueue, commitState, syncFromSupabase]
+    [assignDbIdAndQueue, commitState, enqueuePendingOp, syncFromSupabase]
   );
 
   const updateExaminee = useCallback(
@@ -870,7 +1381,6 @@ export function useAcrptStore() {
       >
     ) => {
       const prev = stateRef.current;
-      let updatedItem: Examinee | null = null;
 
       const nextList = prev.examinees
         .map((ex) => {
@@ -895,7 +1405,6 @@ export function useAcrptStore() {
             });
             updated.scores = newScores;
           }
-          updatedItem = updated;
           return updated;
         })
         .sort((a, b) => a.queueNo - b.queueNo);
@@ -903,15 +1412,26 @@ export function useAcrptStore() {
       lastWriteAtRef.current = Date.now();
       commitState({ ...prev, examinees: nextList });
 
-      if (updatedItem) {
-        const target = updatedItem;
+      const target = nextList.find((ex) => ex.id === id);
+      if (target) {
         void (async () => {
-          await syncExamineeToSupabase(target, prev.settings, assignDbId);
-          await syncFromSupabase(true);
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setBrowserOnline(false);
+            enqueuePendingOp({ type: 'upsert_examinee', examineeId: target.id });
+            return;
+          }
+          const res = await syncExamineeToSupabase(target, prev.settings, assignDbId);
+          if (res.networkError) {
+            setSupabaseOnline(false);
+            enqueuePendingOp({ type: 'upsert_examinee', examineeId: target.id });
+          } else {
+            setSupabaseOnline(true);
+            await syncFromSupabase(true);
+          }
         })();
       }
     },
-    [assignDbId, commitState, syncFromSupabase]
+    [assignDbId, commitState, enqueuePendingOp, syncFromSupabase]
   );
 
   const deleteExaminee = useCallback(
@@ -939,15 +1459,32 @@ export function useAcrptStore() {
       if (target) {
         const entryToSave = trashedEntry;
         void (async () => {
-          await Promise.all([
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setBrowserOnline(false);
+            enqueuePendingOp({ type: 'delete_examinee', examinee: target });
+            if (entryToSave) enqueuePendingOp({ type: 'upsert_trash', items: [entryToSave] });
+            return;
+          }
+          const [delRes, trashRes] = await Promise.all([
             deleteExamineeFromSupabase(target),
-            entryToSave ? upsertTrashItemsToSupabase([entryToSave]) : Promise.resolve(),
+            entryToSave ? upsertTrashItemsToSupabase([entryToSave]) : Promise.resolve({ ok: true } as SyncResult),
           ]);
-          await syncFromSupabase(true);
+          if (delRes.networkError) {
+            enqueuePendingOp({ type: 'delete_examinee', examinee: target });
+          }
+          if (trashRes.networkError && entryToSave) {
+            enqueuePendingOp({ type: 'upsert_trash', items: [entryToSave] });
+          }
+          if (delRes.networkError || trashRes.networkError) {
+            setSupabaseOnline(false);
+          } else {
+            setSupabaseOnline(true);
+            await syncFromSupabase(true);
+          }
         })();
       }
     },
-    [commitState, commitTrash, syncFromSupabase]
+    [commitState, commitTrash, enqueuePendingOp, syncFromSupabase]
   );
 
   const restoreFromTrash = useCallback(
@@ -977,7 +1514,17 @@ export function useAcrptStore() {
       });
 
       void (async () => {
-        await Promise.all([
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setBrowserOnline(false);
+          enqueuePendingOp({ type: 'delete_trash', trashId });
+          enqueuePendingOp({
+            type: 'insert_examinee',
+            examineeId: restoredItem.id,
+            preferOriginalQueue: true,
+          });
+          return;
+        }
+        const [delTrashRes, insRes] = await Promise.all([
           deleteTrashItemFromSupabase(trashId),
           insertNewExamineeToSupabase(
             restoredItem,
@@ -989,10 +1536,25 @@ export function useAcrptStore() {
             true
           ),
         ]);
-        await syncFromSupabase(true);
+        if (delTrashRes.networkError) {
+          enqueuePendingOp({ type: 'delete_trash', trashId });
+        }
+        if (insRes.networkError) {
+          enqueuePendingOp({
+            type: 'insert_examinee',
+            examineeId: restoredItem.id,
+            preferOriginalQueue: true,
+          });
+        }
+        if (delTrashRes.networkError || insRes.networkError) {
+          setSupabaseOnline(false);
+        } else {
+          setSupabaseOnline(true);
+          await syncFromSupabase(true);
+        }
       })();
     },
-    [assignDbIdAndQueue, commitState, commitTrash, syncFromSupabase]
+    [assignDbIdAndQueue, commitState, commitTrash, enqueuePendingOp, syncFromSupabase]
   );
 
   const restoreAllFromTrash = useCallback(() => {
@@ -1028,9 +1590,25 @@ export function useAcrptStore() {
     });
 
     void (async () => {
-      await clearTrashInSupabase();
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setBrowserOnline(false);
+        enqueuePendingOp({ type: 'clear_trash' });
+        itemsToInsert.forEach((item) => {
+          enqueuePendingOp({
+            type: 'insert_examinee',
+            examineeId: item.id,
+            preferOriginalQueue: true,
+          });
+        });
+        return;
+      }
+      const clrRes = await clearTrashInSupabase();
+      if (clrRes.networkError) {
+        enqueuePendingOp({ type: 'clear_trash' });
+      }
+      let hadNetErr = Boolean(clrRes.networkError);
       for (const item of itemsToInsert) {
-        await insertNewExamineeToSupabase(
+        const insRes = await insertNewExamineeToSupabase(
           item,
           prev.settings,
           (oldId, newId, finalQueueNo) => {
@@ -1039,31 +1617,66 @@ export function useAcrptStore() {
           },
           true
         );
+        if (insRes.networkError) {
+          hadNetErr = true;
+          enqueuePendingOp({
+            type: 'insert_examinee',
+            examineeId: item.id,
+            preferOriginalQueue: true,
+          });
+        }
       }
-      await syncFromSupabase(true);
+      if (hadNetErr) {
+        setSupabaseOnline(false);
+      } else {
+        setSupabaseOnline(true);
+        await syncFromSupabase(true);
+      }
     })();
-  }, [assignDbIdAndQueue, commitState, commitTrash, syncFromSupabase]);
+  }, [assignDbIdAndQueue, commitState, commitTrash, enqueuePendingOp, syncFromSupabase]);
 
   const permanentDeleteFromTrash = useCallback(
     (trashId: string) => {
       lastTrashWriteAtRef.current = Date.now();
       commitTrash(trashRef.current.filter((item) => item.trashId !== trashId));
       void (async () => {
-        await deleteTrashItemFromSupabase(trashId);
-        await syncFromSupabase(true);
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setBrowserOnline(false);
+          enqueuePendingOp({ type: 'delete_trash', trashId });
+          return;
+        }
+        const res = await deleteTrashItemFromSupabase(trashId);
+        if (res.networkError) {
+          setSupabaseOnline(false);
+          enqueuePendingOp({ type: 'delete_trash', trashId });
+        } else {
+          setSupabaseOnline(true);
+          await syncFromSupabase(true);
+        }
       })();
     },
-    [commitTrash, syncFromSupabase]
+    [commitTrash, enqueuePendingOp, syncFromSupabase]
   );
 
   const emptyTrash = useCallback(() => {
     lastTrashWriteAtRef.current = Date.now();
     commitTrash([]);
     void (async () => {
-      await clearTrashInSupabase();
-      await syncFromSupabase(true);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setBrowserOnline(false);
+        enqueuePendingOp({ type: 'clear_trash' });
+        return;
+      }
+      const res = await clearTrashInSupabase();
+      if (res.networkError) {
+        setSupabaseOnline(false);
+        enqueuePendingOp({ type: 'clear_trash' });
+      } else {
+        setSupabaseOnline(true);
+        await syncFromSupabase(true);
+      }
     })();
-  }, [commitTrash, syncFromSupabase]);
+  }, [commitTrash, enqueuePendingOp, syncFromSupabase]);
 
   const resequenceQueues = useCallback(() => {
     const prev = stateRef.current;
@@ -1075,10 +1688,25 @@ export function useAcrptStore() {
     commitState({ ...prev, examinees: sortedList });
 
     void (async () => {
-      await upsertExamineesToSupabase(sortedList, prev.settings, assignDbId);
-      await syncFromSupabase(true);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setBrowserOnline(false);
+        sortedList.forEach((ex) => {
+          enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+        });
+        return;
+      }
+      const res = await upsertExamineesToSupabase(sortedList, prev.settings, assignDbId);
+      if (res.networkError) {
+        setSupabaseOnline(false);
+        sortedList.forEach((ex) => {
+          enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+        });
+      } else {
+        setSupabaseOnline(true);
+        await syncFromSupabase(true);
+      }
     })();
-  }, [assignDbId, commitState, syncFromSupabase]);
+  }, [assignDbId, commitState, enqueuePendingOp, syncFromSupabase]);
 
   const recordStationScore = useCallback(
     (
@@ -1089,7 +1717,6 @@ export function useAcrptStore() {
       note?: string
     ) => {
       const prev = stateRef.current;
-      let updatedItem: Examinee | null = null;
 
       const nextExaminees = prev.examinees.map((ex) => {
         if (ex.id !== examineeId) return ex;
@@ -1113,50 +1740,78 @@ export function useAcrptStore() {
             },
           },
         };
-        updatedItem = nextEx;
         return nextEx;
       });
 
       lastWriteAtRef.current = Date.now();
       commitState({ ...prev, examinees: nextExaminees });
 
-      if (updatedItem) {
-        const target = updatedItem;
+      const target = nextExaminees.find((ex) => ex.id === examineeId);
+      if (target) {
         void (async () => {
-          await syncExamineeToSupabase(target, prev.settings, assignDbId);
-          await syncFromSupabase(true);
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setBrowserOnline(false);
+            enqueuePendingOp({ type: 'record_station', examineeId: target.id, stationId });
+            return;
+          }
+          const res = await syncSingleStationToSupabase(
+            target,
+            stationId,
+            prev.settings,
+            assignDbId
+          );
+          if (res.networkError) {
+            setSupabaseOnline(false);
+            enqueuePendingOp({ type: 'record_station', examineeId: target.id, stationId });
+          } else {
+            setSupabaseOnline(true);
+            await syncFromSupabase(true);
+          }
         })();
       }
     },
-    [assignDbId, commitState, syncFromSupabase]
+    [assignDbId, commitState, enqueuePendingOp, syncFromSupabase]
   );
 
   const clearStationScore = useCallback(
     (examineeId: string, stationId: StationId) => {
       const prev = stateRef.current;
-      let updatedItem: Examinee | null = null;
 
       const nextExaminees = prev.examinees.map((ex) => {
         if (ex.id !== examineeId) return ex;
         const nextScores = { ...ex.scores };
         delete nextScores[stationId];
-        const nextEx = { ...ex, scores: nextScores };
-        updatedItem = nextEx;
-        return nextEx;
+        return { ...ex, scores: nextScores };
       });
 
       lastWriteAtRef.current = Date.now();
       commitState({ ...prev, examinees: nextExaminees });
 
-      if (updatedItem) {
-        const target = updatedItem;
+      const target = nextExaminees.find((ex) => ex.id === examineeId);
+      if (target) {
         void (async () => {
-          await syncExamineeToSupabase(target, prev.settings, assignDbId);
-          await syncFromSupabase(true);
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setBrowserOnline(false);
+            enqueuePendingOp({ type: 'record_station', examineeId: target.id, stationId });
+            return;
+          }
+          const res = await syncSingleStationToSupabase(
+            target,
+            stationId,
+            prev.settings,
+            assignDbId
+          );
+          if (res.networkError) {
+            setSupabaseOnline(false);
+            enqueuePendingOp({ type: 'record_station', examineeId: target.id, stationId });
+          } else {
+            setSupabaseOnline(true);
+            await syncFromSupabase(true);
+          }
         })();
       }
     },
-    [assignDbId, commitState, syncFromSupabase]
+    [assignDbId, commitState, enqueuePendingOp, syncFromSupabase]
   );
 
   const updateSettings = useCallback(
@@ -1194,14 +1849,41 @@ export function useAcrptStore() {
       commitState({ examinees: nextExaminees, settings: nextSettings });
 
       void (async () => {
-        await upsertSettingsToSupabase(nextSettings);
+        if (typeof navigator !== 'undefined' && !navigator.onLine) {
+          setBrowserOnline(false);
+          enqueuePendingOp({ type: 'upsert_settings' });
+          if (recalculatedExaminees) {
+            recalculatedExaminees.forEach((ex) => {
+              enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+            });
+          }
+          return;
+        }
+        const sRes = await upsertSettingsToSupabase(nextSettings);
+        let hadNetErr = Boolean(sRes.networkError);
+        if (sRes.networkError) {
+          enqueuePendingOp({ type: 'upsert_settings' });
+        }
         if (recalculatedExaminees) {
-          await upsertExamineesToSupabase(recalculatedExaminees, nextSettings, assignDbId);
-          await syncFromSupabase(true);
+          const eRes = await upsertExamineesToSupabase(recalculatedExaminees, nextSettings, assignDbId);
+          if (eRes.networkError) {
+            hadNetErr = true;
+            recalculatedExaminees.forEach((ex) => {
+              enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+            });
+          }
+        }
+        if (hadNetErr) {
+          setSupabaseOnline(false);
+        } else {
+          setSupabaseOnline(true);
+          if (recalculatedExaminees) {
+            await syncFromSupabase(true);
+          }
         }
       })();
     },
-    [assignDbId, commitState, syncFromSupabase]
+    [assignDbId, commitState, enqueuePendingOp, syncFromSupabase]
   );
 
   const resetToEmptySession = useCallback(() => {
@@ -1224,15 +1906,39 @@ export function useAcrptStore() {
       examinees: [],
     }));
     void (async () => {
-      if (backedUp.length > 0) {
-        await upsertTrashItemsToSupabase(backedUp);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setBrowserOnline(false);
+        if (backedUp.length > 0) enqueuePendingOp({ type: 'upsert_trash', items: backedUp });
+        enqueuePendingOp({ type: 'upsert_settings' });
+        enqueuePendingOp({ type: 'clear_examinees' });
+        return;
       }
-      await upsertSettingsToSupabase(settings);
-      const { error } = await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
-      if (error) console.error('Supabase clear examinees error:', error);
-      await syncFromSupabase(true);
+      let hadNetErr = false;
+      if (backedUp.length > 0) {
+        const tRes = await upsertTrashItemsToSupabase(backedUp);
+        if (tRes.networkError) {
+          hadNetErr = true;
+          enqueuePendingOp({ type: 'upsert_trash', items: backedUp });
+        }
+      }
+      const sRes = await upsertSettingsToSupabase(settings);
+      if (sRes.networkError) {
+        hadNetErr = true;
+        enqueuePendingOp({ type: 'upsert_settings' });
+      }
+      const cRes = await clearExamineesInSupabase();
+      if (cRes.networkError) {
+        hadNetErr = true;
+        enqueuePendingOp({ type: 'clear_examinees' });
+      }
+      if (hadNetErr) {
+        setSupabaseOnline(false);
+      } else {
+        setSupabaseOnline(true);
+        await syncFromSupabase(true);
+      }
     })();
-  }, [commitTrash, persistState, syncFromSupabase]);
+  }, [commitTrash, enqueuePendingOp, persistState, syncFromSupabase]);
 
   const loadSampleData = useCallback(() => {
     const seed = createInitialSeedState();
@@ -1243,12 +1949,33 @@ export function useAcrptStore() {
       examinees: seed.examinees,
     }));
     void (async () => {
-      await upsertSettingsToSupabase(currentSettings);
-      await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
-      await upsertExamineesToSupabase(seed.examinees, currentSettings, assignDbId);
-      await syncFromSupabase(true);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setBrowserOnline(false);
+        enqueuePendingOp({ type: 'upsert_settings' });
+        enqueuePendingOp({ type: 'clear_examinees' });
+        seed.examinees.forEach((ex) => {
+          enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+        });
+        return;
+      }
+      const sRes = await upsertSettingsToSupabase(currentSettings);
+      const cRes = await clearExamineesInSupabase();
+      const eRes = await upsertExamineesToSupabase(seed.examinees, currentSettings, assignDbId);
+      if (sRes.networkError || cRes.networkError || eRes.networkError) {
+        setSupabaseOnline(false);
+        if (sRes.networkError) enqueuePendingOp({ type: 'upsert_settings' });
+        if (cRes.networkError) enqueuePendingOp({ type: 'clear_examinees' });
+        if (eRes.networkError) {
+          seed.examinees.forEach((ex) => {
+            enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+          });
+        }
+      } else {
+        setSupabaseOnline(true);
+        await syncFromSupabase(true);
+      }
     })();
-  }, [assignDbId, persistState, syncFromSupabase]);
+  }, [assignDbId, enqueuePendingOp, persistState, syncFromSupabase]);
 
   const importJsonBackup = useCallback(
     (jsonText: string): { ok: boolean; message: string } => {
@@ -1260,17 +1987,38 @@ export function useAcrptStore() {
         lastWriteAtRef.current = Date.now();
         persistState(() => parsed);
         void (async () => {
-          await upsertSettingsToSupabase(parsed.settings);
-          await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
-          await upsertExamineesToSupabase(parsed.examinees, parsed.settings, assignDbId);
-          await syncFromSupabase(true);
+          if (typeof navigator !== 'undefined' && !navigator.onLine) {
+            setBrowserOnline(false);
+            enqueuePendingOp({ type: 'upsert_settings' });
+            enqueuePendingOp({ type: 'clear_examinees' });
+            parsed.examinees.forEach((ex) => {
+              enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+            });
+            return;
+          }
+          const sRes = await upsertSettingsToSupabase(parsed.settings);
+          const cRes = await clearExamineesInSupabase();
+          const eRes = await upsertExamineesToSupabase(parsed.examinees, parsed.settings, assignDbId);
+          if (sRes.networkError || cRes.networkError || eRes.networkError) {
+            setSupabaseOnline(false);
+            if (sRes.networkError) enqueuePendingOp({ type: 'upsert_settings' });
+            if (cRes.networkError) enqueuePendingOp({ type: 'clear_examinees' });
+            if (eRes.networkError) {
+              parsed.examinees.forEach((ex) => {
+                enqueuePendingOp({ type: 'upsert_examinee', examineeId: ex.id });
+              });
+            }
+          } else {
+            setSupabaseOnline(true);
+            await syncFromSupabase(true);
+          }
         })();
         return { ok: true, message: `นำเข้าข้อมูลกำลังพล ${parsed.examinees.length} นายเรียบร้อยแล้ว` };
       } catch {
         return { ok: false, message: 'ไม่สามารถอ่านไฟล์ JSON ได้' };
       }
     },
-    [assignDbId, persistState, syncFromSupabase]
+    [assignDbId, enqueuePendingOp, persistState, syncFromSupabase]
   );
 
   const exportCsvReport = useCallback(() => {
@@ -1564,10 +2312,21 @@ export function useAcrptStore() {
     return encodeStateToShareUrl(stateRef.current);
   }, []);
 
+  const retrySyncNow = useCallback(async () => {
+    setBrowserOnline(typeof navigator !== 'undefined' ? navigator.onLine : true);
+    await syncFromSupabase(true);
+  }, [syncFromSupabase]);
+
   return {
     examinees: state.examinees,
     trash,
     settings: state.settings,
+    isOffline,
+    pendingSyncCount: pendingQueue.length,
+    isFlushingQueue,
+    reconnectedNotice,
+    dismissReconnectedNotice: () => setReconnectedNotice(null),
+    retrySyncNow,
     addExaminee,
     updateExaminee,
     deleteExaminee,

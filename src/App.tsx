@@ -19,6 +19,7 @@ import { SummaryReport } from './components/SummaryReport';
 import { ScoringTableView } from './components/ScoringTableView';
 import { AdminSettingsView } from './components/AdminSettingsView';
 import { TrashBinView } from './components/TrashBinView';
+import { OfflineAlertOverlay } from './components/OfflineAlertOverlay';
 import { StationId, UserRole } from './types/acrpt';
 
 type AdminTab = 'queue' | 'station' | 'report' | 'criteria' | 'trash' | 'settings';
@@ -71,6 +72,12 @@ export default function App() {
     examinees,
     trash,
     settings,
+    isOffline,
+    pendingSyncCount,
+    isFlushingQueue,
+    reconnectedNotice,
+    dismissReconnectedNotice,
+    retrySyncNow,
     addExaminee,
     updateExaminee,
     deleteExaminee,
@@ -123,16 +130,30 @@ export default function App() {
     setCurrentUser(null);
     setMobileMenuOpen(false);
   };
+  const offlineOverlay = (
+    <OfflineAlertOverlay
+      isOffline={isOffline}
+      pendingSyncCount={pendingSyncCount}
+      isFlushingQueue={isFlushingQueue}
+      reconnectedNotice={reconnectedNotice}
+      onDismissReconnected={dismissReconnectedNotice}
+      onRetrySync={retrySyncNow}
+    />
+  );
+
   if (!currentUser) {
     return (
-      <LoginScreen
-        settings={settings}
-        onLogin={(role) => {
-          setCurrentUser(role);
-          setAdminTab('queue');
-          setStationTab('terminal');
-        }}
-      />
+      <>
+        {offlineOverlay}
+        <LoginScreen
+          settings={settings}
+          onLogin={(role) => {
+            setCurrentUser(role);
+            setAdminTab('queue');
+            setStationTab('terminal');
+          }}
+        />
+      </>
     );
   }
 
@@ -178,7 +199,13 @@ export default function App() {
   };
 
   return (
-    <div className="min-h-screen bg-[#2e6643] text-[#2e6643] flex flex-col lg:flex-row">
+    <>
+      {offlineOverlay}
+      <div
+        className={`min-h-screen bg-[#2e6643] text-[#2e6643] flex flex-col lg:flex-row ${
+          isOffline || pendingSyncCount > 0 || isFlushingQueue ? 'pt-10' : ''
+        }`}
+      >
       {/* Sidebar Navigation */}
       <aside
         className={`no-print fixed inset-y-0 left-0 z-40 w-64 bg-slate-900 text-slate-100 flex flex-col justify-between transform transition-transform lg:static lg:translate-x-0 ${
@@ -378,5 +405,6 @@ export default function App() {
         </main>
       </div>
     </div>
+    </>
   );
 }
