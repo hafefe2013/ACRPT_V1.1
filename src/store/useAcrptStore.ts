@@ -399,6 +399,51 @@ async function upsertSettingsToSupabase(settings: TestSettings) {
   }
 }
 
+interface SupabaseTrashRow {
+  trash_id: string;
+  deleted_at: string;
+  examinee: Examinee;
+}
+
+function isMissingTableError(error: { code?: string } | null): boolean {
+  return error?.code === 'PGRST205' || error?.code === '42P01';
+}
+
+async function upsertTrashItemsToSupabase(items: TrashedExaminee[]) {
+  if (items.length === 0) return;
+  const rows = items.map((item) => ({
+    trash_id: item.trashId,
+    deleted_at: item.deletedAt,
+    examinee: item.examinee,
+  }));
+  const { error } = await supabase
+    .from('acrpt_trash')
+    .upsert(rows, { onConflict: 'trash_id' });
+  if (error && !isMissingTableError(error)) {
+    console.error('Supabase upsert trash error:', error);
+  }
+}
+
+async function deleteTrashItemFromSupabase(trashId: string) {
+  const { error } = await supabase
+    .from('acrpt_trash')
+    .delete()
+    .eq('trash_id', trashId);
+  if (error && !isMissingTableError(error)) {
+    console.error('Supabase delete trash item error:', error);
+  }
+}
+
+async function clearTrashInSupabase() {
+  const { error } = await supabase
+    .from('acrpt_trash')
+    .delete()
+    .neq('trash_id', '__never__');
+  if (error && !isMissingTableError(error)) {
+    console.error('Supabase clear trash error:', error);
+  }
+}
+
 export function useAcrptStore() {
   const [state, setState] = useState<AcrptAppState>(() => loadStateFromStorage());
   const stateRef = useRef<AcrptAppState>(state);
@@ -410,6 +455,7 @@ export function useAcrptStore() {
 
   const isSyncingRef = useRef(false);
   const lastWriteAtRef = useRef(0);
+  const lastTrashWriteAtRef = useRef(0);
 
   const commitTrash = useCallback((next: TrashedExaminee[]) => {
     trashRef.current = next;
@@ -454,11 +500,17 @@ export function useAcrptStore() {
   const syncFromSupabase = useCallback(
     async (force = false) => {
       if (isSyncingRef.current) return;
-      if (!force && Date.now() - lastWriteAtRef.current < 1500) return;
+      if (
+        !force &&
+        (Date.now() - lastWriteAtRef.current < 1500 ||
+          Date.now() - lastTrashWriteAtRef.current < 1500)
+      ) {
+        return;
+      }
 
       isSyncingRef.current = true;
       try {
-        const [examRes, settingsRes] = await Promise.all([
+        const [examRes, settingsRes, trashRes] = await Promise.all([
           supabase
             .from('acrpt_examinees')
             .select('*')
@@ -468,61 +520,81 @@ export function useAcrptStore() {
             .select('settings')
             .eq('id', 'default')
             .maybeSingle(),
+          supabase
+            .from('acrpt_trash')
+            .select('trash_id, deleted_at, examinee')
+            .order('deleted_at', { ascending: false }),
         ]);
 
-        // Protect against overwriting a brand-new local write that started during this fetch
-        if (!force && Date.now() - lastWriteAtRef.current < 1500) return;
+        const skipStateCommit = !force && Date.now() - lastWriteAtRef.current < 1500;
+        const skipTrashCommit = !force && Date.now() - lastTrashWriteAtRef.current < 1500;
 
-        const prev = stateRef.current;
+        if (!skipStateCommit) {
+          const prev = stateRef.current;
 
-        let nextSettings = prev.settings;
-        if (!settingsRes.error && settingsRes.data?.settings) {
-          const remoteRaw = settingsRes.data.settings as Partial<TestSettings>;
-          const normalizedRemoteSettings: TestSettings = {
-            ...DEFAULT_SETTINGS,
-            ...remoteRaw,
-            stationPins: {
-              ...DEFAULT_SETTINGS.stationPins,
-              ...(remoteRaw.stationPins ?? {}),
-            },
-          };
-          if (JSON.stringify(prev.settings) !== JSON.stringify(normalizedRemoteSettings)) {
-            nextSettings = normalizedRemoteSettings;
+          let nextSettings = prev.settings;
+          if (!settingsRes.error && settingsRes.data?.settings) {
+            const remoteRaw = settingsRes.data.settings as Partial<TestSettings>;
+            const normalizedRemoteSettings: TestSettings = {
+              ...DEFAULT_SETTINGS,
+              ...remoteRaw,
+              stationPins: {
+                ...DEFAULT_SETTINGS.stationPins,
+                ...(remoteRaw.stationPins ?? {}),
+              },
+            };
+            if (JSON.stringify(prev.settings) !== JSON.stringify(normalizedRemoteSettings)) {
+              nextSettings = normalizedRemoteSettings;
+            }
+          }
+
+          let nextExaminees = prev.examinees;
+          if (!examRes.error && Array.isArray(examRes.data)) {
+            if (examRes.data.length === 0) {
+              const hadSyncedRows = prev.examinees.some((e) => e.id.startsWith('sb-'));
+              if (hadSyncedRows && prev.examinees.length > 0) {
+                nextExaminees = [];
+              }
+            } else {
+              const remoteExaminees = (examRes.data as SupabaseExamineeRow[])
+                .map((row) => {
+                  const localMatch = prev.examinees.find(
+                    (e) =>
+                      e.id === `sb-${row.id}` ||
+                      (e.queueNo === row.queue_no &&
+                        e.firstName === row.first_name &&
+                        e.lastName === row.last_name)
+                  );
+                  return fromSupabaseExamineeRow(row, nextSettings, localMatch);
+                })
+                .sort((a, b) => a.queueNo - b.queueNo);
+
+              if (JSON.stringify(prev.examinees) !== JSON.stringify(remoteExaminees)) {
+                nextExaminees = remoteExaminees;
+              }
+            }
+          }
+
+          if (nextSettings !== prev.settings || nextExaminees !== prev.examinees) {
+            commitState({
+              examinees: nextExaminees,
+              settings: nextSettings,
+            });
           }
         }
 
-        let nextExaminees = prev.examinees;
-        if (!examRes.error && Array.isArray(examRes.data)) {
-          if (examRes.data.length === 0) {
-            const hadSyncedRows = prev.examinees.some((e) => e.id.startsWith('sb-'));
-            if (hadSyncedRows && prev.examinees.length > 0) {
-              nextExaminees = [];
-            }
-          } else {
-            const remoteExaminees = (examRes.data as SupabaseExamineeRow[])
-              .map((row) => {
-                const localMatch = prev.examinees.find(
-                  (e) =>
-                    e.id === `sb-${row.id}` ||
-                    (e.queueNo === row.queue_no &&
-                      e.firstName === row.first_name &&
-                      e.lastName === row.last_name)
-                );
-                return fromSupabaseExamineeRow(row, nextSettings, localMatch);
-              })
-              .sort((a, b) => a.queueNo - b.queueNo);
+        if (!skipTrashCommit && !trashRes.error && Array.isArray(trashRes.data)) {
+          const remoteTrash: TrashedExaminee[] = (trashRes.data as SupabaseTrashRow[])
+            .filter((row) => Boolean(row.trash_id) && Boolean(row.examinee))
+            .map((row) => ({
+              trashId: row.trash_id,
+              deletedAt: row.deleted_at,
+              examinee: row.examinee,
+            }));
 
-            if (JSON.stringify(prev.examinees) !== JSON.stringify(remoteExaminees)) {
-              nextExaminees = remoteExaminees;
-            }
+          if (JSON.stringify(trashRef.current) !== JSON.stringify(remoteTrash)) {
+            commitTrash(remoteTrash);
           }
-        }
-
-        if (nextSettings !== prev.settings || nextExaminees !== prev.examinees) {
-          commitState({
-            examinees: nextExaminees,
-            settings: nextSettings,
-          });
         }
       } catch (err) {
         console.error('Failed to sync from Supabase:', err);
@@ -530,7 +602,7 @@ export function useAcrptStore() {
         isSyncingRef.current = false;
       }
     },
-    [commitState]
+    [commitState, commitTrash]
   );
 
   useEffect(() => {
@@ -587,6 +659,13 @@ export function useAcrptStore() {
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'acrpt_settings' },
+        () => {
+          void syncFromSupabase(true);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'acrpt_trash' },
         () => {
           void syncFromSupabase(true);
         }
@@ -779,13 +858,15 @@ export function useAcrptStore() {
     (id: string) => {
       const prev = stateRef.current;
       const target = prev.examinees.find((ex) => ex.id === id);
+      let trashedEntry: TrashedExaminee | null = null;
 
       if (target) {
-        const trashedEntry: TrashedExaminee = {
+        trashedEntry = {
           trashId: `tr-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           deletedAt: new Date().toISOString(),
           examinee: target,
         };
+        lastTrashWriteAtRef.current = Date.now();
         commitTrash([trashedEntry, ...trashRef.current]);
       }
 
@@ -796,8 +877,12 @@ export function useAcrptStore() {
       });
 
       if (target) {
+        const entryToSave = trashedEntry;
         void (async () => {
-          await deleteExamineeFromSupabase(target);
+          await Promise.all([
+            deleteExamineeFromSupabase(target),
+            entryToSave ? upsertTrashItemsToSupabase([entryToSave]) : Promise.resolve(),
+          ]);
           await syncFromSupabase(true);
         })();
       }
@@ -810,6 +895,7 @@ export function useAcrptStore() {
       const entry = trashRef.current.find((item) => item.trashId === trashId);
       if (!entry) return;
 
+      lastTrashWriteAtRef.current = Date.now();
       commitTrash(trashRef.current.filter((item) => item.trashId !== trashId));
 
       const prev = stateRef.current;
@@ -831,15 +917,18 @@ export function useAcrptStore() {
       });
 
       void (async () => {
-        await insertNewExamineeToSupabase(
-          restoredItem,
-          prev.settings,
-          (oldId, newId, finalQueueNo) => {
-            lastWriteAtRef.current = Date.now();
-            assignDbIdAndQueue(oldId, newId, finalQueueNo);
-          },
-          true
-        );
+        await Promise.all([
+          deleteTrashItemFromSupabase(trashId),
+          insertNewExamineeToSupabase(
+            restoredItem,
+            prev.settings,
+            (oldId, newId, finalQueueNo) => {
+              lastWriteAtRef.current = Date.now();
+              assignDbIdAndQueue(oldId, newId, finalQueueNo);
+            },
+            true
+          ),
+        ]);
         await syncFromSupabase(true);
       })();
     },
@@ -850,6 +939,7 @@ export function useAcrptStore() {
     const entries = [...trashRef.current];
     if (entries.length === 0) return;
 
+    lastTrashWriteAtRef.current = Date.now();
     commitTrash([]);
 
     const prev = stateRef.current;
@@ -878,6 +968,7 @@ export function useAcrptStore() {
     });
 
     void (async () => {
+      await clearTrashInSupabase();
       for (const item of itemsToInsert) {
         await insertNewExamineeToSupabase(
           item,
@@ -895,14 +986,24 @@ export function useAcrptStore() {
 
   const permanentDeleteFromTrash = useCallback(
     (trashId: string) => {
+      lastTrashWriteAtRef.current = Date.now();
       commitTrash(trashRef.current.filter((item) => item.trashId !== trashId));
+      void (async () => {
+        await deleteTrashItemFromSupabase(trashId);
+        await syncFromSupabase(true);
+      })();
     },
-    [commitTrash]
+    [commitTrash, syncFromSupabase]
   );
 
   const emptyTrash = useCallback(() => {
+    lastTrashWriteAtRef.current = Date.now();
     commitTrash([]);
-  }, [commitTrash]);
+    void (async () => {
+      await clearTrashInSupabase();
+      await syncFromSupabase(true);
+    })();
+  }, [commitTrash, syncFromSupabase]);
 
   const resequenceQueues = useCallback(() => {
     const prev = stateRef.current;
@@ -1045,13 +1146,15 @@ export function useAcrptStore() {
 
   const resetToEmptySession = useCallback(() => {
     const prev = stateRef.current;
+    let backedUp: TrashedExaminee[] = [];
     if (prev.examinees.length > 0) {
       const deletedAt = new Date().toISOString();
-      const backedUp: TrashedExaminee[] = prev.examinees.map((ex, idx) => ({
+      backedUp = prev.examinees.map((ex, idx) => ({
         trashId: `tr-${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
         deletedAt,
         examinee: ex,
       }));
+      lastTrashWriteAtRef.current = Date.now();
       commitTrash([...backedUp, ...trashRef.current]);
     }
     const settings = prev.settings;
@@ -1061,11 +1164,15 @@ export function useAcrptStore() {
       examinees: [],
     }));
     void (async () => {
+      if (backedUp.length > 0) {
+        await upsertTrashItemsToSupabase(backedUp);
+      }
       await upsertSettingsToSupabase(settings);
       const { error } = await supabase.from('acrpt_examinees').delete().neq('queue_no', -1);
       if (error) console.error('Supabase clear examinees error:', error);
+      await syncFromSupabase(true);
     })();
-  }, [commitTrash, persistState]);
+  }, [commitTrash, persistState, syncFromSupabase]);
 
   const loadSampleData = useCallback(() => {
     const seed = createInitialSeedState();
