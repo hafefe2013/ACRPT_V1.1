@@ -540,11 +540,32 @@ export function formatRawValue(
   return `${rawValue} ${station.unitLabel}`;
 }
 
+export const ALL_STATIONS: StationId[] = [1, 2, 3, 4, 5, 6];
+export const NORMAL_UNIT_STATIONS: StationId[] = [3, 5, 6];
+export const NORMAL_UNIT_LABEL = 'หน่วยปกติ';
+
+export function isNormalUnitExaminee(examinee: Pick<Examinee, 'isocUnit'>): boolean {
+  return (examinee.isocUnit ?? '').trim() === NORMAL_UNIT_LABEL;
+}
+
+export function getRequiredStations(examinee: Pick<Examinee, 'isocUnit'>): StationId[] {
+  return isNormalUnitExaminee(examinee) ? NORMAL_UNIT_STATIONS : ALL_STATIONS;
+}
+
+export function isStationRequiredForExaminee(
+  examinee: Pick<Examinee, 'isocUnit'>,
+  stationId: StationId
+): boolean {
+  return getRequiredStations(examinee).includes(stationId);
+}
+
 export function summarizeExaminee(examinee: Examinee, settings: TestSettings): ExamineeSummary {
-  const ids: StationId[] = [1, 2, 3, 4, 5, 6];
+  const requiredStations = getRequiredStations(examinee);
+  const totalRequiredStations = requiredStations.length;
+  const isThreeStationTrack = totalRequiredStations === 3;
   const recordedPoints: number[] = [];
 
-  for (const id of ids) {
+  for (const id of requiredStations) {
     const rec = examinee.scores[id];
     if (rec !== undefined) {
       recordedPoints.push(rec.points);
@@ -552,9 +573,9 @@ export function summarizeExaminee(examinee: Examinee, settings: TestSettings): E
   }
 
   const completedStations = recordedPoints.length;
-  const isComplete = completedStations === 6;
+  const isComplete = completedStations === totalRequiredStations;
   const totalPoints = recordedPoints.reduce((acc, p) => acc + p, 0);
-  const maxPoints = 600;
+  const maxPoints = totalRequiredStations * 100;
   const percentage = isComplete
     ? Number(((totalPoints / maxPoints) * 100).toFixed(1))
     : completedStations > 0
@@ -579,6 +600,9 @@ export function summarizeExaminee(examinee: Examinee, settings: TestSettings): E
 
   return {
     completedStations,
+    totalRequiredStations,
+    requiredStations,
+    isThreeStationTrack,
     isComplete,
     totalPoints,
     maxPoints,

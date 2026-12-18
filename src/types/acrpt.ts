@@ -57,6 +57,9 @@ export interface TrashedExaminee {
 
 export interface ExamineeSummary {
   completedStations: number;
+  totalRequiredStations: number;
+  requiredStations: StationId[];
+  isThreeStationTrack: boolean;
   isComplete: boolean;
   totalPoints: number;
   maxPoints: number;

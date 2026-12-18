@@ -14,7 +14,7 @@ import {
   Link2,
   Check,
 } from 'lucide-react';
-import { getAgeBracket, getStations, summarizeExaminee } from '../data/acrptScoring';
+import { getAgeBracket, getStations, isStationRequiredForExaminee, summarizeExaminee } from '../data/acrptScoring';
 import { Examinee, Gender, StationId, TestSettings } from '../types/acrpt';
 import { copyTextToClipboard } from '../utils/shareLink';
 import { ExamineeFormModal, ExamineeScorecardModal } from './ExamineeModal';
@@ -107,14 +107,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const stats = useMemo(() => {
     const total = enriched.length;
     const completed = enriched.filter((x) => x.summary.isComplete);
+    const completed6Count = completed.filter((x) => !x.summary.isThreeStationTrack).length;
+    const completed3Count = completed.filter((x) => x.summary.isThreeStationTrack).length;
     const passed = completed.filter((x) => x.summary.passed).length;
     const failed = completed.filter((x) => !x.summary.passed).length;
-    const avgScore =
-      completed.length > 0
-        ? Math.round(
-            completed.reduce((acc, x) => acc + x.summary.totalPoints, 0) / completed.length
-          )
-        : 0;
     const avgPct =
       completed.length > 0
         ? Number(
@@ -127,21 +123,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return {
       total,
       completedCount: completed.length,
+      completed6Count,
+      completed3Count,
       passed,
       failed,
-      avgScore,
       avgPct,
     };
   }, [enriched]);
 
-  const stationCounts = useMemo(() => {
-    const counts: Record<StationId, number> = { 1: 0, 2: 0, 3: 0, 4: 0, 5: 0, 6: 0 };
+  const stationStats = useMemo(() => {
+    const map: Record<StationId, { recorded: number; eligible: number }> = {
+      1: { recorded: 0, eligible: 0 },
+      2: { recorded: 0, eligible: 0 },
+      3: { recorded: 0, eligible: 0 },
+      4: { recorded: 0, eligible: 0 },
+      5: { recorded: 0, eligible: 0 },
+      6: { recorded: 0, eligible: 0 },
+    };
     examinees.forEach((ex) => {
       ([1, 2, 3, 4, 5, 6] as StationId[]).forEach((sid) => {
-        if (ex.scores[sid]) counts[sid] += 1;
+        if (isStationRequiredForExaminee(ex, sid)) {
+          map[sid].eligible += 1;
+          if (ex.scores[sid]) map[sid].recorded += 1;
+        }
       });
     });
-    return counts;
+    return map;
   }, [examinees]);
 
   const filtered = useMemo(() => {
@@ -249,7 +256,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {stats.total} <span className="text-sm font-normal text-slate-500">นาย</span>
           </div>
           <div className="text-xs text-slate-500 mt-1 font-mono-tabular">
-            ครบ 6 สถานี {stats.completedCount} นาย
+            ทดสอบครบแล้ว {stats.completedCount} นาย
           </div>
         </div>
 
@@ -278,10 +285,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="bg-white border border-slate-200 rounded-xl p-5">
           <div className="text-xs text-slate-500">คะแนนเฉลี่ยรวม</div>
           <div className="text-2xl font-bold font-mono-tabular text-slate-900 mt-1">
-            {stats.avgScore} <span className="text-sm font-normal text-slate-400">/ 600</span>
+            <span className="text-sm font-normal text-slate-500">เฉลี่ยร้อยละ </span>
+            {stats.avgPct}%
           </div>
           <div className="text-xs text-slate-500 mt-1 font-mono-tabular">
-            เฉลี่ยร้อยละ {stats.avgPct}%
+            {stats.completedCount > 0
+              ? `6 สถานี ${stats.completed6Count} · 3 สถานี ${stats.completed3Count} นาย`
+              : 'ยังไม่มีผู้ทดสอบครบ'}
           </div>
         </div>
       </div>
@@ -296,8 +306,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
           {stations.map((st) => {
-            const count = stationCounts[st.id];
-            const pct = stats.total > 0 ? Math.round((count / stats.total) * 100) : 0;
+            const { recorded, eligible } = stationStats[st.id];
+            const pct = eligible > 0 ? Math.round((recorded / eligible) * 100) : 0;
             return (
               <button
                 key={st.id}
@@ -321,7 +331,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   />
                 </div>
                 <div className="text-[11px] font-mono-tabular text-slate-500 mt-1.5">
-                  บันทึกแล้ว {count}/{stats.total} นาย
+                  บันทึกแล้ว {recorded}/{eligible} นาย
                 </div>
               </button>
             );
@@ -472,7 +482,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <td className="px-4 py-3 whitespace-nowrap">
                         <div className="text-slate-800">{examinee.unit}</div>
                         {examinee.isocUnit && examinee.isocUnit !== '-' && (
-                          <div className="text-[11px] text-slate-500">กอ.รมน.: {examinee.isocUnit}</div>
+                          <div className="text-[11px] text-slate-500">
+                            กอ.รมน.: {examinee.isocUnit}
+                            {summary.isThreeStationTrack ? ' (สอบ 3 สถานี)' : ''}
+                          </div>
                         )}
                       </td>
                       <td className="px-4 py-3 text-xs text-slate-600 whitespace-nowrap">
@@ -492,8 +505,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <td className="px-4 py-3">
                         <div className="flex items-center justify-center gap-1">
                           {([1, 2, 3, 4, 5, 6] as StationId[]).map((sid) => {
+                            const isRequired = summary.requiredStations.includes(sid);
                             const rec = examinee.scores[sid];
-                            const isLow = rec && rec.points < settings.minStationScore;
+                            const isLow = isRequired && rec && rec.points < settings.minStationScore;
+                            if (!isRequired) {
+                              return (
+                                <button
+                                  key={sid}
+                                  type="button"
+                                  onClick={() => onJumpToStation(sid)}
+                                  title={`สถานี ${sid}: หน่วยปกติ (ไม่ต้องสอบ)`}
+                                  className="w-7 h-7 rounded text-xs font-mono-tabular font-medium border bg-slate-100 border-slate-200 text-slate-300"
+                                >
+                                  —
+                                </button>
+                              );
+                            }
                             return (
                               <button
                                 key={sid}
@@ -524,7 +551,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span className="font-semibold text-slate-900">
                               {summary.totalPoints}
                             </span>
-                            <span className="text-xs text-slate-400"> / 600</span>
+                            <span className="text-xs text-slate-400"> / {summary.maxPoints}</span>
                             <div className="text-[11px] text-slate-500">{summary.percentage}%</div>
                           </div>
                         ) : (
@@ -547,7 +574,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         {summary.statusLabel === 'รอทดสอบบางสถานี' && (
                           <span className="text-amber-700 flex items-center gap-1.5">
                             <Clock className="w-4 h-4 shrink-0" />
-                            รอสถานี ({summary.completedStations}/6)
+                            รอสถานี ({summary.completedStations}/{summary.totalRequiredStations})
                           </span>
                         )}
                         {summary.statusLabel === 'ยังไม่เริ่มทดสอบ' && (

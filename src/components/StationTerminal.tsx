@@ -17,6 +17,7 @@ import {
   getBenchmarkRange,
   getRawValueForPoints,
   getStations,
+  isStationRequiredForExaminee,
 } from '../data/acrptScoring';
 import { Examinee, StationId, TestSettings } from '../types/acrpt';
 
@@ -67,44 +68,56 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
     [examinees]
   );
 
-  const pendingList = useMemo(
-    () => sortedExaminees.filter((ex) => ex.scores[stationId] === undefined),
+  const eligibleExaminees = useMemo(
+    () => sortedExaminees.filter((ex) => isStationRequiredForExaminee(ex, stationId)),
     [sortedExaminees, stationId]
+  );
+
+  const pendingList = useMemo(
+    () => eligibleExaminees.filter((ex) => ex.scores[stationId] === undefined),
+    [eligibleExaminees, stationId]
   );
 
   const recordedList = useMemo(
-    () => sortedExaminees.filter((ex) => ex.scores[stationId] !== undefined),
-    [sortedExaminees, stationId]
+    () => eligibleExaminees.filter((ex) => ex.scores[stationId] !== undefined),
+    [eligibleExaminees, stationId]
   );
 
   const displayedQueue = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
     const base =
       queueFilter === 'pending'
-        ? pendingList
+        ? q
+          ? sortedExaminees.filter(
+              (ex) => !isStationRequiredForExaminee(ex, stationId) || ex.scores[stationId] === undefined
+            )
+          : pendingList
         : queueFilter === 'recorded'
           ? recordedList
           : sortedExaminees;
 
-    const q = searchQuery.trim().toLowerCase();
     if (!q) return base;
     return base.filter((ex) => {
       const full = `${ex.queueNo} ${ex.rank} ${ex.firstName} ${ex.lastName} ${ex.unit} ${ex.isocUnit ?? ''}`.toLowerCase();
       return full.includes(q);
     });
-  }, [queueFilter, pendingList, recordedList, sortedExaminees, searchQuery]);
+  }, [queueFilter, pendingList, recordedList, sortedExaminees, searchQuery, stationId]);
 
   // Select first pending examinee automatically if none selected or station switched
   useEffect(() => {
     if (!selectedId || !sortedExaminees.some((e) => e.id === selectedId)) {
-      const first = pendingList[0] ?? sortedExaminees[0] ?? null;
+      const first = pendingList[0] ?? eligibleExaminees[0] ?? null;
       setSelectedId(first ? first.id : null);
     }
-  }, [stationId, sortedExaminees, pendingList, selectedId]);
+  }, [stationId, sortedExaminees, eligibleExaminees, pendingList, selectedId]);
 
   const selectedExaminee = useMemo(
     () => sortedExaminees.find((ex) => ex.id === selectedId) ?? null,
     [sortedExaminees, selectedId]
   );
+  const isExemptForStation = selectedExaminee
+    ? !isStationRequiredForExaminee(selectedExaminee, stationId)
+    : false;
 
   // Clear status banner only when switching examinee or station
   useEffect(() => {
@@ -188,7 +201,7 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
   const handleSave = (advanceToNext: boolean) => {
     setInputError(null);
     setSaveMessage(null);
-    if (!selectedExaminee) return;
+    if (!selectedExaminee || isExemptForStation) return;
 
     if (parsedRawValue === null) {
       setInputError(
@@ -245,7 +258,7 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
             <span>หน่วยวัด: {station.unitLabel}</span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-tabular">
-              บันทึกแล้ว {recordedList.length}/{sortedExaminees.length} นาย
+              บันทึกแล้ว {recordedList.length}/{eligibleExaminees.length} นาย
             </span>
           </div>
           <h2 className="text-lg font-bold text-slate-900">{station.thaiName}</h2>
@@ -356,6 +369,7 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                 const rec = ex.scores[stationId];
                 const isSelected = ex.id === selectedId;
                 const isLow = rec && rec.points < settings.minStationScore;
+                const isExempt = !isStationRequiredForExaminee(ex, stationId);
 
                 return (
                   <button
@@ -363,7 +377,11 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                     type="button"
                     onClick={() => setSelectedId(ex.id)}
                     className={`w-full text-left px-4 py-3 flex items-center justify-between gap-3 transition-colors ${
-                      isSelected ? 'bg-emerald-50/80' : 'hover:bg-slate-50'
+                      isSelected
+                        ? 'bg-emerald-50/80'
+                        : isExempt
+                          ? 'bg-slate-50/60 hover:bg-slate-100/70'
+                          : 'hover:bg-slate-50'
                     }`}
                   >
                     <div className="min-w-0">
@@ -371,17 +389,22 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                         <span className="font-mono-tabular text-xs font-bold text-slate-900">
                           #{String(ex.queueNo).padStart(3, '0')}
                         </span>
-                        <span className="text-sm font-semibold text-slate-900 truncate">
+                        <span className={`text-sm font-semibold truncate ${isExempt ? 'text-slate-600' : 'text-slate-900'}`}>
                           {ex.rank} {ex.firstName} {ex.lastName}
                         </span>
                       </div>
                       <div className="text-xs text-slate-500 mt-0.5 truncate">
                         {ex.unit} · {ex.gender === 'male' ? 'ชาย' : 'หญิง'} {ex.age} ปี
+                        {isExempt ? ' · หน่วยปกติ (สอบ 3, 5, 6)' : ''}
                       </div>
                     </div>
 
                     <div className="text-right shrink-0">
-                      {rec ? (
+                      {isExempt ? (
+                        <span className="text-xs text-slate-400 font-medium">
+                          ไม่ต้องสอบ
+                        </span>
+                      ) : rec ? (
                         <div>
                           <div
                             className={`text-sm font-mono-tabular font-bold ${
@@ -463,6 +486,18 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                 )}
               </div>
 
+              {isExemptForStation && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3.5 flex items-start gap-3">
+                  <AlertTriangle className="w-5 h-5 text-amber-700 shrink-0 mt-0.5" />
+                  <div className="text-xs text-amber-900 space-y-0.5">
+                    <div className="font-bold text-sm">หน่วยปกติ (สอบเฉพาะสถานี 3, 5, 6)</div>
+                    <p>
+                      กำลังพลรายนี้ไม่ต้องเข้ารับการทดสอบในสถานีที่ {station.id} ({station.code}) ระบบจึงล็อกการบันทึกคะแนนไว้
+                    </p>
+                  </div>
+                </div>
+              )}
+
               {/* Calibrated Benchmark Guide for this Examinee */}
               {benchmark && (
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-lg bg-slate-50 border border-slate-200 text-xs">
@@ -517,13 +552,14 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                             type="number"
                             min={0}
                             max={59}
+                            disabled={isExemptForStation}
                             value={minutesInput}
                             onChange={(e) => {
                               setMinutesInput(e.target.value);
                               setInputError(null);
                             }}
                             placeholder="00"
-                            className="w-full px-3.5 py-3 text-xl font-mono-tabular font-bold text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700"
+                            className="w-full px-3.5 py-3 text-xl font-mono-tabular font-bold text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                           />
                         </div>
                         <span className="text-2xl font-mono-tabular font-bold text-slate-400 pt-5">
@@ -537,13 +573,14 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                             type="number"
                             min={0}
                             max={59}
+                            disabled={isExemptForStation}
                             value={secondsInput}
                             onChange={(e) => {
                               setSecondsInput(e.target.value);
                               setInputError(null);
                             }}
                             placeholder="00"
-                            className="w-full px-3.5 py-3 text-xl font-mono-tabular font-bold text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700"
+                            className="w-full px-3.5 py-3 text-xl font-mono-tabular font-bold text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                           />
                         </div>
                       </div>
@@ -554,13 +591,14 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                           step={station.step}
                           min={0}
                           max={station.maxValid}
+                          disabled={isExemptForStation}
                           value={numericInput}
                           onChange={(e) => {
                             setNumericInput(e.target.value);
                             setInputError(null);
                           }}
                           placeholder="0"
-                          className="w-full px-4 py-3 pr-16 text-2xl font-mono-tabular font-bold text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700"
+                          className="w-full px-4 py-3 pr-16 text-2xl font-mono-tabular font-bold text-slate-900 border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                         />
                         <span className="absolute right-4 top-1/2 -translate-y-1/2 text-sm font-medium text-slate-500">
                           {station.unitLabel}
@@ -575,10 +613,11 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
                     </label>
                     <input
                       type="text"
+                      disabled={isExemptForStation}
                       value={noteInput}
                       onChange={(e) => setNoteInput(e.target.value)}
                       placeholder="เช่น ปฏิบัติถูกต้องครบถ้วน / ขอทดสอบซ่อม"
-                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700"
+                      className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-700 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed"
                     />
                   </div>
                 </div>
@@ -645,16 +684,18 @@ export const StationTerminal: React.FC<StationTerminalProps> = ({
               <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-end gap-3 pt-2 border-t border-slate-200">
                 <button
                   type="button"
+                  disabled={isExemptForStation}
                   onClick={() => handleSave(false)}
-                  className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 flex items-center justify-center gap-2"
+                  className="px-4 py-2.5 text-sm font-medium text-slate-700 bg-white border border-slate-300 rounded-lg hover:bg-slate-50 disabled:bg-slate-100 disabled:text-slate-400 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
                   <Save className="w-4 h-4" />
                   <span>บันทึกผล</span>
                 </button>
                 <button
                   type="button"
+                  disabled={isExemptForStation}
                   onClick={() => handleSave(true)}
-                  className="px-5 py-2.5 text-sm font-medium text-white bg-emerald-800 rounded-lg hover:bg-emerald-900 flex items-center justify-center gap-2"
+                  className="px-5 py-2.5 text-sm font-medium text-white bg-emerald-800 rounded-lg hover:bg-emerald-900 disabled:bg-slate-300 disabled:cursor-not-allowed flex items-center justify-center gap-2"
                 >
                   <span>บันทึกและไปคิวถัดไป</span>
                   <ArrowRight className="w-4 h-4" />

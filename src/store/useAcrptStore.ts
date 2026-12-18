@@ -6,6 +6,7 @@ import {
   formatRawValue,
   getRawValueForPoints,
   getStations,
+  isStationRequiredForExaminee,
   summarizeExaminee,
 } from '../data/acrptScoring';
 import { createInitialSeedState, DEFAULT_SETTINGS } from '../data/seedData';
@@ -33,6 +34,7 @@ interface SupabaseExamineeRow {
   first_name: string;
   last_name: string;
   unit: string;
+  isoc_unit?: string | null;
   gender: Gender;
   age: number;
   weight_kg?: number | null;
@@ -49,6 +51,20 @@ interface SupabaseExamineeRow {
   created_at?: string | null;
 }
 
+function isMissingIsocColumnError(error: { code?: string; message?: string } | null): boolean {
+  if (!error) return false;
+  return (
+    error.code === 'PGRST204' ||
+    error.code === '42703' ||
+    (error.message ?? '').includes('isoc_unit')
+  );
+}
+
+function withoutIsocUnit(row: SupabaseExamineeRow): Omit<SupabaseExamineeRow, 'isoc_unit'> {
+  const { isoc_unit: _ignored, ...rest } = row;
+  return rest;
+}
+
 function toSupabaseExamineeRow(ex: Examinee, settings: TestSettings): SupabaseExamineeRow {
   const summary = summarizeExaminee(ex, settings);
   return {
@@ -57,6 +73,7 @@ function toSupabaseExamineeRow(ex: Examinee, settings: TestSettings): SupabaseEx
     first_name: ex.firstName,
     last_name: ex.lastName,
     unit: ex.unit || '-',
+    isoc_unit: ex.isocUnit || '-',
     gender: ex.gender,
     age: ex.age,
     weight_kg: ex.weightKg !== undefined ? Math.round(ex.weightKg) : null,
@@ -105,7 +122,10 @@ function fromSupabaseExamineeRow(
     firstName: row.first_name,
     lastName: row.last_name,
     unit: row.unit || '-',
-    isocUnit: existingLocal?.isocUnit || '-',
+    isocUnit:
+      row.isoc_unit !== undefined && row.isoc_unit !== null
+        ? row.isoc_unit || '-'
+        : existingLocal?.isocUnit || '-',
     gender,
     age: row.age,
     weightKg: row.weight_kg ?? existingLocal?.weightKg,
@@ -217,7 +237,15 @@ async function syncExamineeToSupabase(
       .from('acrpt_examinees')
       .update(row)
       .eq('id', numericId);
-    if (error) {
+    if (isMissingIsocColumnError(error)) {
+      const { error: fallbackErr } = await supabase
+        .from('acrpt_examinees')
+        .update(withoutIsocUnit(row))
+        .eq('id', numericId);
+      if (fallbackErr) {
+        console.error('Supabase update examinee error:', fallbackErr);
+      }
+    } else if (error) {
       console.error('Supabase update examinee error:', error);
     }
     return;
@@ -235,7 +263,17 @@ async function syncExamineeToSupabase(
   if (!findErr && existing && existing.length > 0) {
     const dbId = existing[0].id as number;
     const { error } = await supabase.from('acrpt_examinees').update(row).eq('id', dbId);
-    if (error) {
+    if (isMissingIsocColumnError(error)) {
+      const { error: fallbackErr } = await supabase
+        .from('acrpt_examinees')
+        .update(withoutIsocUnit(row))
+        .eq('id', dbId);
+      if (fallbackErr) {
+        console.error('Supabase update matched examinee error:', fallbackErr);
+      } else if (onAssignedId) {
+        onAssignedId(ex.id, `sb-${dbId}`);
+      }
+    } else if (error) {
       console.error('Supabase update matched examinee error:', error);
     } else if (onAssignedId) {
       onAssignedId(ex.id, `sb-${dbId}`);
@@ -244,11 +282,21 @@ async function syncExamineeToSupabase(
   }
 
   // Try insert with returning id; fall back to plain insert if SELECT policy is restricted
-  const { data: inserted, error: insertWithSelectErr } = await supabase
+  let { data: inserted, error: insertWithSelectErr } = await supabase
     .from('acrpt_examinees')
     .insert([row])
     .select('id')
     .single();
+
+  if (isMissingIsocColumnError(insertWithSelectErr)) {
+    const res = await supabase
+      .from('acrpt_examinees')
+      .insert([withoutIsocUnit(row)])
+      .select('id')
+      .single();
+    inserted = res.data;
+    insertWithSelectErr = res.error;
+  }
 
   if (!insertWithSelectErr && inserted?.id) {
     if (onAssignedId) {
@@ -258,7 +306,9 @@ async function syncExamineeToSupabase(
   }
 
   if (insertWithSelectErr) {
-    const { error: plainInsertErr } = await supabase.from('acrpt_examinees').insert([row]);
+    const { error: plainInsertErr } = await supabase
+      .from('acrpt_examinees')
+      .insert([withoutIsocUnit(row)]);
     if (plainInsertErr) {
       console.error('Supabase insert examinee error:', plainInsertErr);
     }
@@ -303,11 +353,21 @@ async function insertNewExamineeToSupabase(
     queue_no: assignedQueue,
   };
 
-  const { data: inserted, error: insertErr } = await supabase
+  let { data: inserted, error: insertErr } = await supabase
     .from('acrpt_examinees')
     .insert([row])
     .select('id, queue_no')
     .single();
+
+  if (isMissingIsocColumnError(insertErr)) {
+    const res = await supabase
+      .from('acrpt_examinees')
+      .insert([withoutIsocUnit(row)])
+      .select('id, queue_no')
+      .single();
+    inserted = res.data;
+    insertErr = res.error;
+  }
 
   if (insertErr || !inserted?.id) {
     if (insertErr) {
@@ -1232,7 +1292,7 @@ export function useAcrptStore() {
         `สถานี ${s.id} ${s.shortName.replace(`สถานี ${s.id} · `, '')} (${s.code}) - ผลดิบ (${s.unitLabel})`,
         `สถานี ${s.id} ${s.shortName.replace(`สถานี ${s.id} · `, '')} (${s.code}) - คะแนน`,
       ]),
-      'คะแนนรวม (600)',
+      'คะแนนรวม / เต็ม',
       'ร้อยละ (%)',
       'ผลการประเมิน',
     ];
@@ -1246,6 +1306,9 @@ export function useAcrptStore() {
             ? (ex.weightKg / Math.pow(ex.heightCm / 100, 2)).toFixed(1)
             : '-';
         const stationCells = ([1, 2, 3, 4, 5, 6] as StationId[]).flatMap((sid) => {
+          if (!isStationRequiredForExaminee(ex, sid)) {
+            return ['ไม่ต้องสอบ', 'ไม่ต้องสอบ'];
+          }
           const rec = ex.scores[sid];
           if (!rec) return ['-', '-'];
           return [
@@ -1267,7 +1330,7 @@ export function useAcrptStore() {
           bmi,
           ex.waistInches !== undefined ? String(ex.waistInches) : '-',
           ...stationCells,
-          summary.completedStations > 0 ? String(summary.totalPoints) : '-',
+          summary.completedStations > 0 ? `${summary.totalPoints} / ${summary.maxPoints}` : '-',
           summary.completedStations > 0 ? `${summary.percentage}%` : '-',
           summary.statusLabel,
         ];
@@ -1354,7 +1417,7 @@ export function useAcrptStore() {
           `ผลดิบ (${s.unitLabel})`,
           `คะแนน (${s.code})`,
         ]),
-        'คะแนนรวม (600)',
+        'คะแนนรวม',
         'ร้อยละ (%)',
         'ผลการประเมิน',
       ],
@@ -1368,6 +1431,9 @@ export function useAcrptStore() {
           : '-';
       const stationCells: (string | number)[] = ([1, 2, 3, 4, 5, 6] as StationId[]).flatMap(
         (sid) => {
+          if (!isStationRequiredForExaminee(ex, sid)) {
+            return ['ไม่ต้องสอบ', 'ไม่ต้องสอบ'];
+          }
           const rec = ex.scores[sid];
           if (!rec) return ['-', '-'];
           return [
@@ -1390,7 +1456,7 @@ export function useAcrptStore() {
         bmi,
         ex.waistInches ?? '-',
         ...stationCells,
-        summary.completedStations > 0 ? summary.totalPoints : '-',
+        summary.completedStations > 0 ? `${summary.totalPoints} / ${summary.maxPoints}` : '-',
         summary.completedStations > 0 ? summary.percentage : '-',
         summary.statusLabel,
       ];
@@ -1446,11 +1512,13 @@ export function useAcrptStore() {
     const passed = completed.filter((ex) => summarizeExaminee(ex, state.settings).passed).length;
     const failed = completed.length - passed;
     const passRate = completed.length > 0 ? Number(((passed / completed.length) * 100).toFixed(1)) : 0;
-    const avgTotal =
+    const avgPct =
       completed.length > 0
-        ? Math.round(
-            completed.reduce((acc, ex) => acc + summarizeExaminee(ex, state.settings).totalPoints, 0) /
+        ? Number(
+            (
+              completed.reduce((acc, ex) => acc + summarizeExaminee(ex, state.settings).percentage, 0) /
               completed.length
+            ).toFixed(1)
           )
         : 0;
 
@@ -1461,15 +1529,16 @@ export function useAcrptStore() {
       [],
       ['รายการสรุปภาพรวม', 'จำนวน / ค่า'],
       ['กำลังพลทั้งหมดในทะเบียนคิว (นาย)', sorted.length],
-      ['ทดสอบครบ 6 สถานี (นาย)', completed.length],
+      ['ทดสอบครบตามเกณฑ์สถานี (นาย)', completed.length],
       ['ผ่านเกณฑ์ (นาย)', passed],
       ['ไม่ผ่านเกณฑ์ (นาย)', failed],
       ['อัตราผ่านเกณฑ์ (%)', passRate],
-      ['คะแนนเฉลี่ยรวม (เต็ม 600)', avgTotal],
+      ['คะแนนเฉลี่ยรวม (ร้อยละ %)', avgPct],
       [],
       ['คะแนนเฉลี่ยแยกตามสถานี', 'จำนวนผู้บันทึกผล (นาย)', 'คะแนนเฉลี่ย (เต็ม 100)'],
       ...stations.map((st) => {
         const recs = sorted
+          .filter((ex) => isStationRequiredForExaminee(ex, st.id))
           .map((ex) => ex.scores[st.id])
           .filter((rec): rec is NonNullable<typeof rec> => rec !== undefined);
         const avg =

@@ -199,7 +199,7 @@ export const TrashBinView: React.FC<TrashBinViewProps> = ({
                       <td className="px-4 py-3 font-mono-tabular text-xs text-slate-700 whitespace-nowrap">
                         {summary.completedStations > 0 ? (
                           <span>
-                            {summary.completedStations}/6 สถานี · {summary.totalPoints} คะแนน ({summary.statusLabel})
+                            {summary.completedStations}/{summary.totalRequiredStations} สถานี · {summary.totalPoints}/{summary.maxPoints} คะแนน ({summary.statusLabel})
                           </span>
                         ) : (
                           <span className="text-slate-400">ยังไม่เริ่มทดสอบ</span>

@@ -5,6 +5,7 @@ import {
   getAgeBracket,
   getRawValueForPoints,
   getStations,
+  NORMAL_UNIT_LABEL,
   summarizeExaminee,
 } from '../data/acrptScoring';
 import { Examinee, Gender, StationId, TestSettings, THAI_ARMY_RANKS } from '../types/acrpt';
@@ -386,13 +387,30 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
                 )}
               </div>
               <datalist id="acrpt-isoc-unit-history">
+                {!savedIsocUnits.includes(NORMAL_UNIT_LABEL) && (
+                  <option value={NORMAL_UNIT_LABEL} />
+                )}
                 {savedIsocUnits.map((u) => (
                   <option key={u} value={u} />
                 ))}
               </datalist>
-              {savedIsocUnits.length > 0 && (
-                <div className="mt-1.5 flex flex-wrap items-center gap-1">
-                  {savedIsocUnits.slice(0, 6).map((u) => (
+              <div className="mt-1.5 flex flex-wrap items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setIsocUnit(NORMAL_UNIT_LABEL)}
+                  className={`px-2 py-0.5 text-[11px] rounded border transition-colors ${
+                    isocUnit.trim() === NORMAL_UNIT_LABEL
+                      ? 'bg-amber-50 border-amber-500 text-amber-900 font-semibold'
+                      : 'bg-amber-50/50 border-amber-200 text-amber-800 hover:border-amber-400'
+                  }`}
+                  title="กดเลือกเพื่อให้กำลังพลนายนี้ทดสอบเฉพาะ 3 สถานี (สถานี 3, 5, 6)"
+                >
+                  {NORMAL_UNIT_LABEL} (สอบ 3 สถานี)
+                </button>
+                {savedIsocUnits
+                  .filter((u) => u !== NORMAL_UNIT_LABEL)
+                  .slice(0, 5)
+                  .map((u) => (
                     <button
                       key={u}
                       type="button"
@@ -406,7 +424,11 @@ export const ExamineeFormModal: React.FC<ExamineeFormModalProps> = ({
                       {u}
                     </button>
                   ))}
-                </div>
+              </div>
+              {isocUnit.trim() === NORMAL_UNIT_LABEL && (
+                <p className="mt-1.5 text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2 py-1">
+                  หน่วยปกติ: ทดสอบเฉพาะสถานี 3 (ดันพื้น), 5 (กระดานคว่ำ/ยกเข่า), 6 (วิ่ง 2 กม.) · เต็ม 300 คะแนน
+                </p>
               )}
             </div>
           </div>
@@ -570,7 +592,10 @@ export const ExamineeScorecardModal: React.FC<ExamineeScorecardModalProps> = ({
               {examinee.isocUnit && examinee.isocUnit !== '-' && (
                 <>
                   <span aria-hidden="true">·</span>
-                  <span>กอ.รมน.: {examinee.isocUnit}</span>
+                  <span>
+                    กอ.รมน.: {examinee.isocUnit}
+                    {summary.isThreeStationTrack ? ' (สอบ 3 สถานี: 3, 5, 6)' : ''}
+                  </span>
                 </>
               )}
               <span aria-hidden="true">·</span>
@@ -613,10 +638,10 @@ export const ExamineeScorecardModal: React.FC<ExamineeScorecardModalProps> = ({
           {/* Summary Banner */}
           <div className="grid grid-cols-3 gap-4 p-4 rounded-lg border border-slate-200 bg-slate-50">
             <div>
-              <div className="text-xs text-slate-500">คะแนนรวม (เต็ม 600)</div>
+              <div className="text-xs text-slate-500">คะแนนรวม (เต็ม {summary.maxPoints})</div>
               <div className="text-2xl font-bold font-mono-tabular text-slate-900 mt-0.5">
                 {summary.totalPoints}
-                <span className="text-sm font-normal text-slate-400"> / 600</span>
+                <span className="text-sm font-normal text-slate-400"> / {summary.maxPoints}</span>
               </div>
             </div>
             <div>
@@ -644,14 +669,14 @@ export const ExamineeScorecardModal: React.FC<ExamineeScorecardModalProps> = ({
                   summary.statusLabel === 'ยังไม่เริ่มทดสอบ') && (
                   <span className="text-amber-700 flex items-center gap-1.5">
                     <Clock className="w-4 h-4 shrink-0" />
-                    {summary.statusLabel} ({summary.completedStations}/6)
+                    {summary.statusLabel} ({summary.completedStations}/{summary.totalRequiredStations})
                   </span>
                 )}
               </div>
             </div>
           </div>
 
-          {/* 6 Stations Table */}
+          {/* Stations Table */}
           <div className="border border-slate-200 rounded-lg overflow-hidden">
             <table className="w-full text-sm">
               <thead className="bg-slate-50 border-b border-slate-200 text-xs text-slate-600">
@@ -665,6 +690,7 @@ export const ExamineeScorecardModal: React.FC<ExamineeScorecardModalProps> = ({
               </thead>
               <tbody className="divide-y divide-slate-200">
                 {stations.map((st) => {
+                  const isRequired = summary.requiredStations.includes(st.id);
                   const rec = examinee.scores[st.id];
                   const minRaw = getRawValueForPoints(
                     st.id,
@@ -674,23 +700,36 @@ export const ExamineeScorecardModal: React.FC<ExamineeScorecardModalProps> = ({
                     settings.station5Mode
                   );
                   const minRequiredText = formatRawValue(st.id, minRaw, settings.station5Mode);
-                  const belowMin = rec && rec.points < settings.minStationScore;
+                  const belowMin = isRequired && rec && rec.points < settings.minStationScore;
 
                   return (
-                    <tr key={st.id} className="hover:bg-slate-50/70">
+                    <tr
+                      key={st.id}
+                      className={isRequired ? 'hover:bg-slate-50/70' : 'bg-slate-50/60 text-slate-400'}
+                    >
                       <td className="px-4 py-3">
-                        <div className="font-medium text-slate-900">
+                        <div className={`font-medium ${isRequired ? 'text-slate-900' : 'text-slate-400'}`}>
                           {st.id}. {st.code} · {st.shortName.replace(`สถานี ${st.id} · `, '')}
                         </div>
                         <div className="text-xs text-slate-400 font-mono-tabular">
-                          เกณฑ์ขั้นต่ำ {settings.minStationScore} คะแนน: {minRequiredText}
+                          {isRequired
+                            ? `เกณฑ์ขั้นต่ำ ${settings.minStationScore} คะแนน: ${minRequiredText}`
+                            : 'ไม่ต้องสอบ (หน่วยปกติ)'}
                         </div>
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular text-slate-800">
-                        {rec ? formatRawValue(st.id, rec.rawValue, settings.station5Mode) : '—'}
+                        {!isRequired ? (
+                          <span className="text-slate-400">—</span>
+                        ) : rec ? (
+                          formatRawValue(st.id, rec.rawValue, settings.station5Mode)
+                        ) : (
+                          '—'
+                        )}
                       </td>
                       <td className="px-4 py-3 text-right font-mono-tabular font-semibold">
-                        {rec ? (
+                        {!isRequired ? (
+                          <span className="text-xs font-normal text-slate-400">ไม่ต้องสอบ</span>
+                        ) : rec ? (
                           <span className={belowMin ? 'text-red-700' : 'text-emerald-700'}>
                             {rec.points}
                           </span>
@@ -699,7 +738,7 @@ export const ExamineeScorecardModal: React.FC<ExamineeScorecardModalProps> = ({
                         )}
                       </td>
                       <td className="px-4 py-3 text-right text-xs text-slate-500">
-                        {rec ? rec.recordedBy : '—'}
+                        {isRequired && rec ? rec.recordedBy : '—'}
                       </td>
                       {onClearStation && (
                         <td className="px-3 py-3 text-right">
