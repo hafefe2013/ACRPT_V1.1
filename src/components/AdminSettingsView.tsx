@@ -1,4 +1,4 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Save,
   Download,
@@ -40,6 +40,17 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
   const [confirmReset, setConfirmReset] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setSessionTitle(settings.sessionTitle);
+    setUnitName(settings.unitName);
+    setTestDate(settings.testDate);
+    setPassingPercent(settings.passingPercent);
+    setMinStationScore(settings.minStationScore);
+    setStation5Mode(settings.station5Mode);
+    setAdminPin(settings.adminPin);
+    setStationPins(settings.stationPins);
+  }, [settings]);
 
   const stations = getStations(station5Mode);
 

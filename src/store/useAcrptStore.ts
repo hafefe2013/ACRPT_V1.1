@@ -458,46 +458,70 @@ export function useAcrptStore() {
 
       isSyncingRef.current = true;
       try {
-        const examRes = await supabase
-          .from('acrpt_examinees')
-          .select('*')
-          .order('queue_no', { ascending: true });
-
-        if (examRes.error || !Array.isArray(examRes.data)) return;
+        const [examRes, settingsRes] = await Promise.all([
+          supabase
+            .from('acrpt_examinees')
+            .select('*')
+            .order('queue_no', { ascending: true }),
+          supabase
+            .from('acrpt_settings')
+            .select('settings')
+            .eq('id', 'default')
+            .maybeSingle(),
+        ]);
 
         // Protect against overwriting a brand-new local write that started during this fetch
         if (!force && Date.now() - lastWriteAtRef.current < 1500) return;
 
         const prev = stateRef.current;
 
-        if (examRes.data.length === 0) {
-          const hadSyncedRows = prev.examinees.some((e) => e.id.startsWith('sb-'));
-          if (hadSyncedRows && prev.examinees.length > 0) {
-            commitState({
-              ...prev,
-              examinees: [],
-            });
+        let nextSettings = prev.settings;
+        if (!settingsRes.error && settingsRes.data?.settings) {
+          const remoteRaw = settingsRes.data.settings as Partial<TestSettings>;
+          const normalizedRemoteSettings: TestSettings = {
+            ...DEFAULT_SETTINGS,
+            ...remoteRaw,
+            stationPins: {
+              ...DEFAULT_SETTINGS.stationPins,
+              ...(remoteRaw.stationPins ?? {}),
+            },
+          };
+          if (JSON.stringify(prev.settings) !== JSON.stringify(normalizedRemoteSettings)) {
+            nextSettings = normalizedRemoteSettings;
           }
-          return;
         }
 
-        const remoteExaminees = (examRes.data as SupabaseExamineeRow[])
-          .map((row) => {
-            const localMatch = prev.examinees.find(
-              (e) =>
-                e.id === `sb-${row.id}` ||
-                (e.queueNo === row.queue_no &&
-                  e.firstName === row.first_name &&
-                  e.lastName === row.last_name)
-            );
-            return fromSupabaseExamineeRow(row, prev.settings, localMatch);
-          })
-          .sort((a, b) => a.queueNo - b.queueNo);
+        let nextExaminees = prev.examinees;
+        if (!examRes.error && Array.isArray(examRes.data)) {
+          if (examRes.data.length === 0) {
+            const hadSyncedRows = prev.examinees.some((e) => e.id.startsWith('sb-'));
+            if (hadSyncedRows && prev.examinees.length > 0) {
+              nextExaminees = [];
+            }
+          } else {
+            const remoteExaminees = (examRes.data as SupabaseExamineeRow[])
+              .map((row) => {
+                const localMatch = prev.examinees.find(
+                  (e) =>
+                    e.id === `sb-${row.id}` ||
+                    (e.queueNo === row.queue_no &&
+                      e.firstName === row.first_name &&
+                      e.lastName === row.last_name)
+                );
+                return fromSupabaseExamineeRow(row, nextSettings, localMatch);
+              })
+              .sort((a, b) => a.queueNo - b.queueNo);
 
-        if (JSON.stringify(prev.examinees) !== JSON.stringify(remoteExaminees)) {
+            if (JSON.stringify(prev.examinees) !== JSON.stringify(remoteExaminees)) {
+              nextExaminees = remoteExaminees;
+            }
+          }
+        }
+
+        if (nextSettings !== prev.settings || nextExaminees !== prev.examinees) {
           commitState({
-            ...prev,
-            examinees: remoteExaminees,
+            examinees: nextExaminees,
+            settings: nextSettings,
           });
         }
       } catch (err) {
